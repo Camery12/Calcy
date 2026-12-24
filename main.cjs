@@ -10,12 +10,13 @@ const { scanGames, fingerprint, slug } = require('./lib/scan.cjs');
 const { Mods, walk } = require('./lib/mods.cjs');
 const { Player, running, processes } = require('./lib/play.cjs');
 const fenster = require('./lib/fenster.cjs');
-const { MODEL, Chats, findClaude, claude } = require('./lib/chats.cjs');
+const { MODEL, EFFORT, Chats, findClaude, claude } = require('./lib/chats.cjs');
 const { GameArt, exeIcon } = require('./lib/art.cjs');
 const { Catalog } = require('./lib/catalog.cjs');
 const { Online, hex } = require('./lib/online.cjs');
 const { startBridge } = require('./lib/bridge.cjs');
 const usage = require('./lib/limit.cjs');
+const bilder = require('./lib/bilder.cjs');
 const update = require('./lib/update.cjs');
 const { buildConnector } = require('./lib/connector.cjs');
 
@@ -27,7 +28,7 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'calcy', privileges: { standard:
 if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
 fs.mkdirSync(DATA, { recursive: true });
 
-const settings = { projectsDir: path.join(HOME, 'Projekte'), notifications: true, closeToTray: true, hotkey: true, autostart: false, shopArt: true, updates: true, testOverlay: true, model: 'default', mode: 'default', short: true, welcomed: false, ...readJson(path.join(DATA, 'settings.json'), {}) };
+const settings = { projectsDir: path.join(HOME, 'Projekte'), notifications: true, closeToTray: true, hotkey: true, autostart: false, shopArt: true, updates: true, testOverlay: true, model: 'default', mode: 'default', effort: '', short: true, welcomed: false, ...readJson(path.join(DATA, 'settings.json'), {}) };
 const library = { games: [], manual: [], hidden: [], likes: [], plays: {}, accepted: [], ...readJson(path.join(DATA, 'games.json'), {}) };
 const saveLibrary = () => writeJson(path.join(DATA, 'games.json'), library);
 let win, overlay, tray, bridge, scanning = false, quitting = false;
@@ -149,7 +150,7 @@ function setTest(modId, chatId, min) {
   const old = tests.get(modId); clearTimeout(old?.timer);
   const t = { ...old, modId, chatId: chatId || old?.chatId, title: mods.get(modId).title, until: Date.now() + min * 60000 };
   t.timer = setTimeout(() => { failed.set(modId, 'The test time you chose is over, so Calcy closed the game. Report what you saw, or call play again if you really need another test.'); stopMix(modId); }, min * 60000);
-  tests.set(modId, t); if (!old && t.chatId && settings.testOverlay) t.opened = showOverlay(true); emit('tests', testsView());
+  tests.set(modId, t); if (!old) filmTest(modId).catch(() => {}); if (!old && t.chatId && settings.testOverlay) t.opened = showOverlay(true); emit('tests', testsView());
 }
 function endTest(modId) { const t = tests.get(modId); if (!t) return; clearTimeout(t.timer); tests.delete(modId); emit('tests', testsView()); if (t.opened && !tests.size && !chats.waiting(t.chatId) && !overlay?.isFocused()) overlay?.hide(); }
 const stopMix = (modId) => Promise.all([...player.sessions.values()].filter((s) => s.modId === modId).map((s) => player.stop(s.gameId))).catch((e) => emit('toast', { text: e.message, bad: true }));
@@ -164,13 +165,46 @@ async function modWindow(modId, steps, gameId) {
   const pids = (await running({ dir })).map((x) => x.pid);
   return pids.length ? { ...await fenster.run({ pids, steps }), m } : { hwnd: null, m };
 }
-async function lookAt(modId, wait, gameId) {
-  const until = Date.now() + Math.min(60, Math.max(0, Number(wait) || 0)) * 1000; let w;
-  while (true) { w = await modWindow(modId, undefined, gameId); if ((w.hwnd && !w.minimized) || Date.now() >= until) break; await sleep(1500); }
+// Ein Bild von genau diesem Fenster. Andere Fenster werden sofort verworfen.
+async function grab(hwnd, width = 1280) {
+  const src = (await desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width, height: Math.round(width * 0.625) } })).find((x) => x.id.split(':')[1] === hwnd);
+  if (!src || src.thumbnail.isEmpty()) return null;
+  const { width: w, height: h } = src.thumbnail.getSize(); return { at: Date.now(), w, h, jpg: src.thumbnail.toJPEG(80), raw: src.thumbnail.resize({ width: 48, height: 30 }).toBitmap() };
+}
+// Während eines Tests alle zehn Sekunden ein Bild je Spiel. Bleibt nur im Arbeitsspeicher, höchstens zwei Minuten.
+const film = new Map();
+async function filmTest(modId) {
+  const all = new Map(); film.set(modId, all);
+  while (tests.has(modId) && film.get(modId) === all) {
+    for (const p of mods.parts(mods.get(modId))) {
+      const s = sessionOf(modId, p); if (!s?.seen) continue;
+      const f = all.get(p.game) || { list: [] }; all.set(p.game, f);
+      try { if (!f.hwnd || Date.now() - f.found > 60000) { const w = await modWindow(modId, undefined, p.guest ? p.game : undefined); f.hwnd = w.minimized ? null : w.hwnd; f.found = Date.now(); } const g = f.hwnd && sessionOf(modId, p) === s && await grab(f.hwnd, 800); if (g) { f.list.push(g); f.list.splice(0, f.list.length - 12); } else f.hwnd = null; } catch { f.hwnd = null; }
+    }
+    await sleep(10000);
+  }
+}
+function pictures(list, title, text = '') {
+  const gap = list.map((g) => `${((g.at - list[0].at) / 1000).toFixed(1)}s`).join(', '), notes = [`${title}, ${list[0].w}x${list[0].h}`, list.length > 1 ? `${list.length} pictures, oldest first, at ${gap}` : '', text];
+  if (list.every((g) => bilder.plain(g.raw))) notes.push('The picture is one single colour: still loading, a black screen, or exclusive fullscreen. Look again in a few seconds and read game_log.');
+  else if (list.length > 1 && list.every((g) => bilder.same(g.raw, list[0].raw))) notes.push('Nothing visible changed between these pictures.');
+  const images = list.map((g) => g.jpg.toString('base64')); return { image: images[0], images, note: notes.filter(Boolean).join('. ') };
+}
+async function lookAt(modId, a = {}) {
+  const { m, p } = partOf(modId, a.game_id), old = film.get(modId)?.get(p.game)?.list || [], ago = () => `The newest is ${Math.round((Date.now() - old.at(-1).at) / 1000)} seconds old`;
+  if (!sessionOf(modId, p) && old.length) return pictures(bilder.spread(old.slice(-6), 4), `The game is closed. Last pictures of ${m.title}`, [ago(), failed.get(modId)].filter(Boolean).join('. '));
+  if (a.recent) { if (!old.length) throw new Error('There are no pictures from the test yet. Try again in ten seconds, or without recent.'); return pictures(bilder.spread(old, 6), m.title, ago()); }
+  const until = Date.now() + Math.min(60, Math.max(0, Number(a.wait_seconds) || 0)) * 1000; let w;
+  while (true) { w = await modWindow(modId, undefined, a.game_id); if ((w.hwnd && !w.minimized) || Date.now() >= until) break; await sleep(1500); }
   if (!w.hwnd) throw new Error('The game has no window yet. Try again with wait_seconds.'); if (w.minimized) throw new Error('The game window is minimized. game_input brings it back.');
-  const src = (await desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: 1280, height: 800 } })).find((x) => x.id.split(':')[1] === w.hwnd);
-  if (!src || src.thumbnail.isEmpty()) throw new Error('Windows gives no picture of this window. Exclusive fullscreen cannot be captured; use windowed or borderless mode.');
-  const { width, height } = src.thumbnail.getSize(); return { image: src.thumbnail.toJPEG(80).toString('base64'), note: `${w.m.title}, ${width}x${height}` };
+  const n = Math.min(6, Math.max(1, Math.round(Number(a.count) || 1))), every = Math.min(5000, Math.max(200, Number(a.every_ms) || 700)), list = [];
+  for (let i = 0; i < n; i++) { const t = Date.now(), g = await grab(w.hwnd, n > 1 ? 800 : 1280); if (g) list.push(g); else if (!list.length && old.length) return pictures(bilder.spread(old.slice(-6), 3), `No live picture right now, the game may be closing. Last pictures of ${m.title}`, ago()); else if (!list.length) throw new Error('Windows gives no picture of this window. Exclusive fullscreen cannot be captured; use windowed or borderless mode.'); else break; if (i < n - 1) await sleep(Math.max(0, every - (Date.now() - t))); }
+  return { ...pictures(list, w.m.title), plain: list.every((g) => bilder.plain(g.raw)) };
+}
+// Das erste Bild nach dem Start. Wartet kurz, bis mehr als eine leere Fläche zu sehen ist.
+async function firstLook(modId, res) {
+  let v = null; for (let i = 0; i < 5; i++) { try { v = await lookAt(modId, {}); if (!v.plain) break; } catch {} if (!tests.has(modId)) break; await sleep(2000); }
+  return v?.images ? { image: v.image, images: v.images, note: JSON.stringify({ ...res, picture: v.note }) } : res;
 }
 async function gameLog(modId, gameId) {
   const { p, dir } = partOf(modId, gameId); if (!dir || !fs.existsSync(dir)) throw new Error('This mashup has not been started yet.');
@@ -224,6 +258,7 @@ async function fromClaude(method, a, chatId) {
         }
         if (a.cover) { const ext = path.extname(a.cover).toLowerCase(); if (!['.png', '.jpg', '.jpeg'].includes(ext)) throw new Error('cover must be PNG or JPG'); fs.copyFileSync(a.cover, path.join(tmp, ext === '.png' ? 'cover.png' : 'cover.jpg')); }
         writeJson(path.join(tmp, 'calcy.json'), { uid: old?.id, title: a.title, description: a.description, version: (old?.version || 0) + 1, games: [base, ...(a.games || src?.games || chat?.games || [])].filter(Boolean), kind: a.kind || old?.kind, exe: a.exe || old?.exe, guests, multiplayer: a.multiplayer ?? old?.multiplayer });
+        if (old) await mods.keep(old.id).catch(() => {});
         const m = await mods.importPackage(tmp, a.kind === 'standalone' ? null : base, { made: true, basedOn: foreign ? src.online.id : null });
         if (chat) chats.patch(chatId, { modId: m.id, games: [...new Set([...chat.games, ...guests])] }); sendMods();
         const count = await Promise.all(mods.parts(m).filter((p) => p.guest).map(async (p) => ({ game: p.game, files: (await walk(p.src)).length }))), rest = m.kind === 'standalone' ? [] : (chat?.games || []).filter((g) => g !== base && !guests.includes(g) && getGame(g) && !getGame(g).locked);
@@ -231,10 +266,10 @@ async function fromClaude(method, a, chatId) {
       } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
     }
     case 'set_mod_enabled': return { ok: true, notes: await checked(a.mod_id, !!a.enabled) };
-    case 'play': if (!!a.mod_id === !!a.game_id) throw new Error('Pass exactly one of mod_id or game_id'); await playGame(a.mod_id ? mods.get(a.mod_id).game : a.game_id, a.mod_id || null); if (a.mod_id && [...player.sessions.values()].some((x) => x.modId === a.mod_id)) setTest(a.mod_id, chatId, minutes(a.test_minutes, 5)); if (!a.mod_id) return { started: true }; for (let i = 0; i < 45; i++) { const s = [...player.sessions.values()].find((x) => x.modId === a.mod_id && !x.guest); if (!s) throw new Error(failed.get(a.mod_id) || 'The game closed right after starting. Read game_log.'); const wait = [...player.sessions.values()].some((x) => x.modId === a.mod_id && !x.seen); if (!wait) { const gs = mods.get(a.mod_id).guests || [], off = gs.filter((g) => !player.sessions.get(g.game)?.seen).map((g) => g.game); return { running: true, ...(gs.length ? { guestsRunning: gs.map((g) => g.game).filter((g) => !off.includes(g)), guestsNotRunning: off } : {}), next: 'Call look_at_game with wait_seconds, then game_log. For a guest game pass its game_id too.' }; } await sleep(2000); } return { running: false, note: 'Still starting. Try look_at_game.' };
-    case 'look_at_game': return lookAt(String(a.mod_id), a.wait_seconds, a.game_id);
+    case 'play': if (!!a.mod_id === !!a.game_id) throw new Error('Pass exactly one of mod_id or game_id'); await playGame(a.mod_id ? mods.get(a.mod_id).game : a.game_id, a.mod_id || null); if (a.mod_id && [...player.sessions.values()].some((x) => x.modId === a.mod_id)) setTest(a.mod_id, chatId, minutes(a.test_minutes, 5)); if (!a.mod_id) return { started: true }; for (let i = 0; i < 45; i++) { const s = [...player.sessions.values()].find((x) => x.modId === a.mod_id && !x.guest); if (!s) throw new Error(failed.get(a.mod_id) || 'The game closed right after starting. Read game_log.'); const wait = [...player.sessions.values()].some((x) => x.modId === a.mod_id && !x.seen); if (!wait) { const gs = mods.get(a.mod_id).guests || [], off = gs.filter((g) => !player.sessions.get(g.game)?.seen).map((g) => g.game); return firstLook(a.mod_id, { running: true, ...(gs.length ? { guestsRunning: gs.map((g) => g.game).filter((g) => !off.includes(g)), guestsNotRunning: off } : {}), next: 'Look closely at the picture, then game_log. look_at_game with count shows movement. For a guest game pass its game_id too.' }); } await sleep(2000); } return { running: false, note: 'Still starting. Try look_at_game.' };
+    case 'look_at_game': { const { plain, ...r } = await lookAt(String(a.mod_id), a); return r; }
     case 'test_time': if (!tests.has(a.mod_id)) throw new Error('No test is running for this mashup.'); setTest(a.mod_id, null, minutes(a.minutes, 5)); return { minutesLeft: minutes(a.minutes, 5) };
-    case 'game_input': { for (let i = 0; i < 20 && overlay?.isFocused(); i++) await sleep(1000); if (overlay?.isFocused()) throw new Error('The person is writing in the overlay. Wait for the message, then go on.'); const list = fenster.steps(a.steps), w = await modWindow(String(a.mod_id), list, a.game_id); if (!w.hwnd) throw new Error('The game has no window yet.'); if (w.ok) return { done: true }; throw new Error({ SWITCHED: 'The person switched to another window, so the input stopped. Do not fight for the focus.', NOFOCUS: 'The game window could not be brought to the front. The person is probably busy with something else.' }[w.error] || w.error || 'Input failed'); }
+    case 'game_input': { for (let i = 0; i < 20 && overlay?.isFocused(); i++) await sleep(1000); if (overlay?.isFocused()) throw new Error('The person is writing in the overlay. Wait for the message, then go on.'); const list = fenster.steps(a.steps), w = await modWindow(String(a.mod_id), list, a.game_id); if (!w.hwnd) throw new Error('The game has no window yet.'); if (w.ok) { if (a.picture === false) return { done: true }; await sleep(300); try { const v = await lookAt(String(a.mod_id), { game_id: a.game_id }); return { image: v.image, images: v.images, note: `Done. ${v.note}` }; } catch { return { done: true, note: 'No picture afterwards. Call look_at_game.' }; } } throw new Error({ SWITCHED: 'The person switched to another window, so the input stopped. Do not fight for the focus.', NOFOCUS: 'The game window could not be brought to the front. The person is probably busy with something else.' }[w.error] || w.error || 'Input failed'); }
     case 'game_log': return gameLog(String(a.mod_id), a.game_id);
     case 'stop_game': { const s = player.sessions.get(a.game_id) || [...player.sessions.values()].find((x) => x.modId === a.game_id && !x.guest) || [...player.sessions.values()].find((x) => x.modId === a.game_id); if (!s) throw new Error('This game was not started through Calcy'); const open = () => player.sessions.get(s.gameId) === s || (!s.guest && s.modId && [...player.sessions.values()].some((x) => x.modId === s.modId)); await player.stop(s.gameId); for (let i = 0; i < 25 && open(); i++) await sleep(1000); if (open()) throw new Error('The game is still closing. Try again in a moment.'); } return { stopped: true };
     case 'ask_person': if (!chatId) throw new Error('Only inside a Calcy chat'); return chats.question(chatId, a.question, a.options);
@@ -244,6 +279,9 @@ async function fromClaude(method, a, chatId) {
 }
 
 const dirSize = async (dir) => { let n = 0; try { for (const e of await fs.promises.readdir(dir, { withFileTypes: true, recursive: true })) if (e.isFile()) n += (await fs.promises.stat(path.join(e.parentPath, e.name)).catch(() => ({ size: 0 }))).size; } catch {} return n; };
+// Eingefügte Bilder liegen nur kurz hier. Beim Abschicken kommen sie in den Projektordner.
+const PASTE = path.join(DATA, 'einfuegen');
+function keepPicture(name, data, ext) { fs.mkdirSync(PASTE, { recursive: true }); const f = path.join(PASTE, `${name} ${new Date().toLocaleTimeString('sv').replace(/:/g, '-')}-${crypto.randomBytes(2).toString('hex')}.${ext}`); fs.writeFileSync(f, data); return f; }
 const pick = async (options) => { const r = await dialog.showOpenDialog(win, options); return r.canceled ? [] : r.filePaths; };
 const api = {
   state: () => ({ version: app.getVersion(), update: fresh, limit, tests: testsView(), games: gamesView(), mods: mods.items.map(modView), chats: chats.list(), sessions: player.list(), settings, scanning, me: online.me(), hasServer: !!online.url, far: farView() }),
@@ -306,6 +344,15 @@ const api = {
   far: (games) => { addFar(games); },
   chat: (id) => chats.view(chats.get(id)),
   createChat: (r) => chats.create(r), sendChat: (id, text, files) => chats.send(id, text, files), stopChat: (id) => chats.stop(id), retryChat: (id) => chats.retry(id), patchChat: (id, p) => chats.patch(id, p), removeChat: (id) => chats.remove(id),
+  unqueue: (id, msg) => chats.unqueue(id, msg), sendNow: (id) => chats.sendNow(id),
+  copy: (text) => { require('electron').clipboard.writeText(String(text)); },
+  savePaste: async (data) => { const i = nativeImage.createFromBuffer(Buffer.from(data)); if (i.isEmpty()) throw new Error('Das Bild aus der Zwischenablage lässt sich nicht lesen.'); return keepPicture('Bild', i.toPNG(), 'png'); },
+  shotGame: async (modId) => { let v; try { v = await lookAt(modId, {}); } catch { throw new Error('Vom Spiel gibt es gerade kein Bild. Im exklusiven Vollbild geht das nicht, stell es auf Fenster oder randlos.'); } return keepPicture('Spiel', Buffer.from(v.images.at(-1), 'base64'), 'jpg'); },
+  versions: (id) => mods.versions(id),
+  restoreVersion: async (id, v) => {
+    if ([...player.sessions.values()].some((s) => s.modId === id)) throw new Error('Schließ zuerst das Spiel.'); if (chats.list().some((c) => c.modId === id && chats.procs.has(c.id))) throw new Error('Claude arbeitet gerade daran. Warte kurz oder stopp ihn zuerst.');
+    const m = await mods.restore(id, v); sendMods(); for (const c of chats.list()) if (c.modId === id) chats.patch(c.id, { note: `Hinweis von Calcy: Die Person hat Version ${Number(v)} zurückgeholt, sie ist jetzt Version ${m.version}. Ihre verpackten Dateien liegen in ${path.join(mods.dir, id)}. Der Projektordner enthält noch den neueren Stand. Bau auf der zurückgeholten Version auf und übernimm Änderungen von danach nur, wenn die Person das will.` }); return m.version;
+  },
   answer: (askId, choice) => chats.answer(askId, choice),
   openProject: (id) => shell.openPath(chats.get(id).dir),
   pickFiles: () => pick({ title: 'Dateien anhängen', properties: ['openFile', 'multiSelections'] }),
@@ -327,7 +374,7 @@ const api = {
     return api.agent();
   },
   set: (key, value) => {
-    const kinds = { notifications: 'boolean', closeToTray: 'boolean', hotkey: 'boolean', autostart: 'boolean', shopArt: 'boolean', updates: 'boolean', testOverlay: 'boolean', welcomed: 'boolean', short: 'boolean', model: MODEL, mode: ['default', 'acceptEdits', 'auto'] }, k = kinds[key];
+    const kinds = { notifications: 'boolean', closeToTray: 'boolean', hotkey: 'boolean', autostart: 'boolean', shopArt: 'boolean', updates: 'boolean', testOverlay: 'boolean', welcomed: 'boolean', short: 'boolean', model: MODEL, effort: ['', ...EFFORT], mode: ['default', 'acceptEdits', 'auto'] }, k = kinds[key];
     if (!k || (Array.isArray(k) ? !k.includes(value) : k instanceof RegExp ? !k.test(value) : typeof value !== k)) throw new Error('Ungültige Einstellung.');
     settings[key] = value; writeJson(path.join(DATA, 'settings.json'), settings);
     if (key === 'autostart') app.setLoginItemSettings({ openAtLogin: value, args: ['--versteckt'] }); if (key === 'hotkey') hotkey(); emit('settings', settings);
@@ -377,10 +424,10 @@ app.on('before-quit', (e) => {
   quitting = true; chats.stopAll(); bridge?.close(); fs.rmSync(path.join(DATA, 'bridge.json'), { force: true });
 });
 app.whenReady().then(async () => {
-  protocol.handle('calcy', (req) => { const u = new URL(req.url); if (u.host === 'net') return /^\/[0-9a-f]+\/\d+\/[0-4]\.jpg$/.test(u.pathname) && online.url ? net.fetch(`${online.url}/f${u.pathname}`, { redirect: 'error' }).catch(() => new Response('', { status: 502 })) : new Response('', { status: 404 }); if (u.host === 'shop') { const [, id, what] = u.pathname.split('/'), to = settings.shopArt && catalog.url(id, what); return to ? net.fetch(to, { redirect: 'error' }).catch(() => new Response('', { status: 502 })) : new Response('', { status: 404 }); } if (u.host === 'art') { const [, kind, id] = u.pathname.split('/'); const f = art.file(decodeURIComponent(id || ''), kind); return f ? net.fetch(pathToFileURL(f).href) : new Response('', { status: 404 }); } const m = mods.items.find((x) => x.id === u.pathname.slice(1)); const c = m && modView(m).cover; return c ? net.fetch(pathToFileURL(path.join(mods.dir, m.id, c)).href) : new Response('', { status: 404 }); });
+  protocol.handle('calcy', (req) => { const u = new URL(req.url); if (u.host === 'net') return /^\/[0-9a-f]+\/\d+\/[0-4]\.jpg$/.test(u.pathname) && online.url ? net.fetch(`${online.url}/f${u.pathname}`, { redirect: 'error' }).catch(() => new Response('', { status: 502 })) : new Response('', { status: 404 }); if (u.host === 'shop') { const [, id, what] = u.pathname.split('/'), to = settings.shopArt && catalog.url(id, what); return to ? net.fetch(to, { redirect: 'error' }).catch(() => new Response('', { status: 502 })) : new Response('', { status: 404 }); } if (u.host === 'neu') { const n = path.basename(decodeURIComponent(u.pathname)), f = path.join(PASTE, n); return /\.(png|jpg)$/.test(n) && fs.existsSync(f) ? net.fetch(pathToFileURL(f).href) : new Response('', { status: 404 }); } if (u.host === 'bild') { const [, id, kind, name] = u.pathname.split('/'), f = chats.picFile(id, kind, decodeURIComponent(name || '')); return f ? net.fetch(pathToFileURL(f).href) : new Response('', { status: 404 }); } if (u.host === 'art') { const [, kind, id] = u.pathname.split('/'); const f = art.file(decodeURIComponent(id || ''), kind); return f ? net.fetch(pathToFileURL(f).href) : new Response('', { status: 404 }); } const m = mods.items.find((x) => x.id === u.pathname.slice(1)); const c = m && modView(m).cover; return c ? net.fetch(pathToFileURL(path.join(mods.dir, m.id, c)).href) : new Response('', { status: 404 }); });
   session.defaultSession.setPermissionRequestHandler((_w, p, ok) => ok(p === 'display-capture' || p === 'media'));
   session.defaultSession.setDisplayMediaRequestHandler(async (_r, ok) => { const s = await desktopCapturer.getSources({ types: ['screen'] }); ok(s[0] ? { video: s[0], audio: 'loopback' } : {}); });
-  Menu.setApplicationMenu(null);
+  Menu.setApplicationMenu(null); fs.rmSync(PASTE, { recursive: true, force: true });
   if (app.isPackaged && !process.env.CALCY_HOME) app.setAsDefaultProtocolClient('calcy');
   bridge = await startBridge(fromClaude); writeJson(path.join(DATA, 'bridge.json'), { port: bridge.port, key: bridge.key });
   createWindow(process.argv.includes('--versteckt')); hotkey();

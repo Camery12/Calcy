@@ -92,3 +92,8 @@ test('Nutzungslimit: Text und laufende Werte', () => {
   assert.equal(when('Jan 2, 3pm', now), new Date(2027, 0, 2, 15).getTime()); assert.equal(when('7:50am', now), new Date(2026, 11, 25, 7, 50).getTime()); assert.deepEqual(parse('Unknown command'), []);
   assert.deepEqual(fromEvent({ unifiedWindows: { five_hour: { utilization: 0.5, resetsAt: 10 }, seven_day: { utilization: 0.914, resetsAt: 20 } } }, l).map((x) => x.percent), [50, 91, 0]);
 });
+test('Spielbilder: leer, unverändert, Auswahl', () => {
+  const { plain, same, spread } = require('../lib/bilder.cjs'), one = Buffer.alloc(48 * 30 * 4, 20), two = Buffer.from(one); for (let i = 0; i < 1600; i++) two[i] = 230;
+  assert.equal(plain(one), true); assert.equal(plain(two), false); assert.equal(same(one, Buffer.from(one)), true); assert.equal(same(one, two), false);
+  assert.deepEqual(spread([1, 2, 3, 4, 5, 6, 7], 3), [1, 4, 7]); assert.deepEqual(spread([1, 2], 6), [1, 2]);
+});
