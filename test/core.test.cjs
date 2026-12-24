@@ -84,3 +84,11 @@ test('Passthrough: Gast bekommt eine eigene Kopie, beide Originale bleiben gleic
   has.v = false; await assert.rejects(mods.setEnabled(m.id, true), /alle seine Spiele/); has.v = true;
   await mods.setEnabled(m.id, false); assert.ok(!fs.existsSync(host) && !fs.existsSync(guest));
 });
+test('Nutzungslimit: Text und laufende Werte', () => {
+  const { parse, when, fromEvent } = require('../lib/limit.cjs'), now = new Date(2026, 11, 24, 21, 0).getTime();
+  const l = parse('You are…\n\nCurrent session: 51% used · resets Dec 25, 12:50am (Europe/Berlin)\nCurrent week (all models): 92% used · resets Dec 29, 3am (Europe/Berlin)\nCurrent week (Sonnet only): 0% used\n\n  63%  Start', now);
+  assert.deepEqual(l.map((x) => [x.id, x.label, x.percent]), [['five_hour', '5 Stunden', 51], ['seven_day', 'Woche', 92], ['x_week_sonnet_only_', 'Woche Sonnet', 0]]);
+  assert.equal(l[0].resetsAt, new Date(2026, 11, 25, 0, 50).getTime()); assert.equal(l[1].resetsAt, new Date(2026, 11, 29, 3).getTime()); assert.equal(l[2].resetsAt, null);
+  assert.equal(when('Jan 2, 3pm', now), new Date(2027, 0, 2, 15).getTime()); assert.equal(when('7:50am', now), new Date(2026, 11, 25, 7, 50).getTime()); assert.deepEqual(parse('Unknown command'), []);
+  assert.deepEqual(fromEvent({ unifiedWindows: { five_hour: { utilization: 0.5, resetsAt: 10 }, seven_day: { utilization: 0.914, resetsAt: 20 } } }, l).map((x) => x.percent), [50, 91, 0]);
+});

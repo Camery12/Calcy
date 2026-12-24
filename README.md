@@ -14,6 +14,7 @@ Calcy findet die Spiele auf deinem PC und baut mit Claude Mashups und Mods darau
 - Bei einem Passthrough laufen zwei Spiele gleichzeitig und sind verbunden. VR-Spiele sollen in VR bleiben.
 - Beim Testen siehst du im Overlay den Chat und die Restzeit und kannst Claude Dinge erlauben oder ablehnen.
 - Fertige Mashups kannst du als Datei teilen.
+- Unten links siehst du dein Claude-Nutzungslimit und wann es sich zurücksetzt.
 - Calcy meldet neue Versionen und installiert sie, wenn du klickst.
 
 ## Was du brauchst

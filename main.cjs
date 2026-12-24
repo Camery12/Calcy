@@ -15,6 +15,7 @@ const { GameArt, exeIcon } = require('./lib/art.cjs');
 const { Catalog } = require('./lib/catalog.cjs');
 const { Online, hex } = require('./lib/online.cjs');
 const { startBridge } = require('./lib/bridge.cjs');
+const usage = require('./lib/limit.cjs');
 const update = require('./lib/update.cjs');
 const { buildConnector } = require('./lib/connector.cjs');
 
@@ -57,7 +58,8 @@ const chats = new Chats({
   getMod: (id) => { const m = mods.items.find((x) => x.id === id); return m && { ...m, path: path.join(mods.dir, id) }; },
   mcpConfig: (chatId) => { const f = path.join(DATA, 'mcp', `${chatId}.json`); writeJson(f, { mcpServers: { calcy: { command: process.execPath, args: [path.join(__dirname, 'mcp.cjs')], env: { ELECTRON_RUN_AS_NODE: '1', CALCY_BRIDGE: path.join(DATA, 'bridge.json'), CALCY_CHAT_KEY: bridge.chatKey(chatId) } } } }); return f; },
   copyDirs: () => [...new Set(mods.items.flatMap((m) => mods.parts(m)).filter((p) => p.at.copy).map((p) => path.dirname(p.at.copy)))],
-  onDone: (c) => { fs.rmSync(path.join(DATA, 'mcp', `${c.id}.json`), { force: true }); notify(c.status === 'done' ? 'Claude ist fertig' : 'Claude braucht dich', c.title, c.id); },
+  onLimit: (info) => { limit = { items: usage.fromEvent(info, limit?.items), at: Date.now() }; emit('limit', limit); },
+  onDone: (c) => { loadLimit(); fs.rmSync(path.join(DATA, 'mcp', `${c.id}.json`), { force: true }); notify(c.status === 'done' ? 'Claude ist fertig' : 'Claude braucht dich', c.title, c.id); },
 });
 function notify(title, body, chatId) {
   if (!settings.notifications || win?.isFocused() || overlay?.isFocused() || !Notification.isSupported()) return;
@@ -124,6 +126,17 @@ async function steamEnv(game, exe) {
   if (!await on()) { await openUri('steam://open/main'); for (let i = 0; i < 20 && !await on(); i++) await sleep(2000); await sleep(6000); }
   return { SteamAppId: game.appId, SteamGameId: game.appId };
 }
+// Claude-Nutzungslimit. Kostet die Abfrage bei einer anderen Claude-Code-Version doch Tokens, bleibt sie aus.
+let limit = null, limitBusy = null, limitOff = false;
+const loadLimit = () => (limitBusy ||= (async () => {
+  if (limitOff) return limit;
+  try {
+    const r = await claude(['-p', '/usage', '--model', 'haiku', '--tools', '', '--strict-mcp-config', '--setting-sources', 'local', '--no-session-persistence', '--output-format', 'json'], 40000), d = JSON.parse(r.out);
+    if (d.total_cost_usd > 0) limitOff = true;
+    const items = usage.parse(d.result); if (items.length) limit = { items, at: Date.now() }; else if (!limit) limit = { items: [], at: Date.now() };
+  } catch { limit ||= { items: [], at: Date.now() }; }
+  emit('limit', limit); return limit;
+})().finally(() => { limitBusy = null; }));
 let fresh = null;
 async function lookForUpdate(asked) {
   if (!asked && !settings.updates) return null;
@@ -170,12 +183,20 @@ async function gameLog(modId, gameId) {
 }
 const checked = (id, on) => { return mods.setEnabled(id, on, { acceptAntiCheat: (g) => library.accepted.includes(g) }).finally(sendMods); };
 
+// Aus welchem Ordner lädt der Mod-Loader wirklich? Andere Launcher biegen das manchmal um.
+function loaderOf(dir) {
+  try {
+    const t = fs.readFileSync(path.join(dir, 'doorstop_config.ini'), 'utf8'), target = t.match(/^\s*target_?assembly\s*=\s*(.+?)\s*$/im)?.[1]; if (!target) return undefined;
+    const root = path.dirname(path.dirname(target)), on = !/^\s*enabled\s*=\s*false/im.test(t) && ['winhttp.dll', 'version.dll'].some((f) => fs.existsSync(path.join(dir, f)));
+    return { target, active: on, targetExists: fs.existsSync(path.resolve(dir, target)), pluginsFolder: path.join(root, 'plugins') };
+  } catch { return undefined; }
+}
 async function fromClaude(method, a, chatId) {
   const brief = (g) => ({ id: g.id, name: g.name, launcher: g.launcher, engine: g.engine, vrFiles: !!g.vr, antiCheat: g.antiCheat, onlineOnly: g.locked, loaders: g.loaders, dir: g.dir });
   switch (method) {
     case 'calcy_status': return { running: player.list(), enabled: mods.items.filter((m) => m.enabled).map((m) => ({ id: m.id, title: m.title, game: m.game })), projects: settings.projectsDir };
     case 'list_games': return library.games.filter((g) => !a.query || g.name.toLowerCase().includes(String(a.query).toLowerCase())).map(brief);
-    case 'inspect_game': { const g = getGame(a.game_id); if (!g) throw new Error('Unknown game id'); return { ...brief(g), exe: g.exe, protectedFolder: !!g.protectedDir, entries: fs.readdirSync(g.dir).slice(0, 200), mods: mods.items.filter((m) => m.game === g.id).map((m) => ({ id: m.id, title: m.title, version: m.version, copyReady: m.enabled })) }; }
+    case 'inspect_game': { const g = getGame(a.game_id); if (!g) throw new Error('Unknown game id'); return { ...brief(g), exe: g.exe, protectedFolder: !!g.protectedDir, modLoader: loaderOf(g.dir), entries: fs.readdirSync(g.dir).slice(0, 200), mods: mods.items.filter((m) => m.game === g.id).map((m) => ({ id: m.id, title: m.title, version: m.version, copyReady: m.enabled })) }; }
     case 'list_mods': return mods.items.map((m) => ({ id: m.id, title: m.title, version: m.version, game: m.game, games: m.games, kind: m.kind, copyReady: m.enabled, copyDir: m.copy || undefined, guests: m.guests?.length ? m.guests.map((g) => ({ game: g.game, copyDir: g.copy || undefined })) : undefined }));
     case 'package_mod': {
       if (!path.isAbsolute(a.files_dir || '') || !fs.existsSync(a.files_dir)) throw new Error('files_dir must be an existing absolute path');
@@ -187,17 +208,26 @@ async function fromClaude(method, a, chatId) {
       const tmp = fs.mkdtempSync(path.join(DATA, 'paket-'));
       try {
         await walk(a.files_dir); fs.cpSync(a.files_dir, path.join(tmp, 'files'), { recursive: true });
-        const guests = Array.isArray(a.guests) ? a.guests.map((g) => String(g.game_id)) : (src?.guests || []).map((g) => g.game);
+        const parts = new Map(); // Gastspiel -> Ordner mit seinen Dateien, null = läuft unverändert mit
+        if (Array.isArray(a.guests)) for (const g of a.guests) parts.set(String(g.game_id), g.files_dir || null);
+        else {
+          for (const g of src?.guests || []) parts.set(g.game, path.join(mods.dir, src.id, 'gast', slug(g.game)));
+          // Auch ohne Angabe finden: dist-gast/<id> neben den Dateien oder <id> darin.
+          for (const g of chat?.games || []) if (g !== base && getGame(g)) for (const d of [path.join(path.dirname(path.resolve(a.files_dir)), 'dist-gast', g), path.join(a.files_dir, g)]) if (fs.existsSync(d)) { parts.set(g, d); if (d.startsWith(path.resolve(a.files_dir) + path.sep)) fs.rmSync(path.join(tmp, 'files', g), { recursive: true, force: true }); break; }
+        }
+        const guests = [...parts.keys()];
+        if (old && old.kind !== 'standalone' && a.kind !== 'standalone' && !Array.isArray(a.guests) && base !== old.game) throw new Error(`This mod belongs to ${old.game}. Packaging files for ${base} alone would replace it. Keep base_game ${old.game} and pass the files for ${base} in guests: [{"game_id":"${base}","files_dir":"..."}]. If ${base} really should become the main game, pass guests explicitly, even if empty.`);
         for (const g of guests) {
           if (!getGame(g)) throw new Error(`Unknown guest game id: ${g}`); if (g === base) throw new Error('A guest game must differ from base_game');
-          const from = Array.isArray(a.guests) ? a.guests.find((x) => String(x.game_id) === g).files_dir : path.join(mods.dir, src.id, 'gast', slug(g)), to = path.join(tmp, 'gast', slug(g));
-          if (from && fs.existsSync(from)) { if (!path.isAbsolute(from)) throw new Error('files_dir of a guest must be absolute'); await walk(from); fs.cpSync(from, to, { recursive: true }); } else if (Array.isArray(a.guests)) throw new Error(`files_dir of guest ${g} does not exist`);
+          const from = parts.get(g), to = path.join(tmp, 'gast', slug(g));
+          if (from && fs.existsSync(from)) { if (!path.isAbsolute(from)) throw new Error('files_dir of a guest must be absolute'); await walk(from); fs.cpSync(from, to, { recursive: true }); } else if (from && Array.isArray(a.guests)) throw new Error(`files_dir of guest ${g} does not exist`);
         }
         if (a.cover) { const ext = path.extname(a.cover).toLowerCase(); if (!['.png', '.jpg', '.jpeg'].includes(ext)) throw new Error('cover must be PNG or JPG'); fs.copyFileSync(a.cover, path.join(tmp, ext === '.png' ? 'cover.png' : 'cover.jpg')); }
         writeJson(path.join(tmp, 'calcy.json'), { uid: old?.id, title: a.title, description: a.description, version: (old?.version || 0) + 1, games: [base, ...(a.games || src?.games || chat?.games || [])].filter(Boolean), kind: a.kind || old?.kind, exe: a.exe || old?.exe, guests, multiplayer: a.multiplayer ?? old?.multiplayer });
         const m = await mods.importPackage(tmp, a.kind === 'standalone' ? null : base, { made: true, basedOn: foreign ? src.online.id : null });
-        if (chat) chats.patch(chatId, { modId: m.id }); sendMods();
-        return { id: m.id, version: m.version, files: m.fileCount, next: 'Call play with this mod_id to test it.' };
+        if (chat) chats.patch(chatId, { modId: m.id, games: [...new Set([...chat.games, ...guests])] }); sendMods();
+        const count = await Promise.all(mods.parts(m).filter((p) => p.guest).map(async (p) => ({ game: p.game, files: (await walk(p.src)).length }))), rest = m.kind === 'standalone' ? [] : (chat?.games || []).filter((g) => g !== base && !guests.includes(g) && getGame(g) && !getGame(g).locked);
+        return { id: m.id, version: m.version, game: m.game, files: m.fileCount, guests: count, ...(rest.length ? { notIncluded: rest, hint: `These chosen games will NOT start with this mashup. For a passthrough call package_mod again with guests: ${JSON.stringify(rest.map((g) => ({ game_id: g, files_dir: 'absolute path of its mod files' })))}` } : {}), next: 'Call play with this mod_id to test it. It starts every game of the mashup.' };
       } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
     }
     case 'set_mod_enabled': return { ok: true, notes: await checked(a.mod_id, !!a.enabled) };
@@ -216,7 +246,7 @@ async function fromClaude(method, a, chatId) {
 const dirSize = async (dir) => { let n = 0; try { for (const e of await fs.promises.readdir(dir, { withFileTypes: true, recursive: true })) if (e.isFile()) n += (await fs.promises.stat(path.join(e.parentPath, e.name)).catch(() => ({ size: 0 }))).size; } catch {} return n; };
 const pick = async (options) => { const r = await dialog.showOpenDialog(win, options); return r.canceled ? [] : r.filePaths; };
 const api = {
-  state: () => ({ version: app.getVersion(), update: fresh, tests: testsView(), games: gamesView(), mods: mods.items.map(modView), chats: chats.list(), sessions: player.list(), settings, scanning, me: online.me(), hasServer: !!online.url, far: farView() }),
+  state: () => ({ version: app.getVersion(), update: fresh, limit, tests: testsView(), games: gamesView(), mods: mods.items.map(modView), chats: chats.list(), sessions: player.list(), settings, scanning, me: online.me(), hasServer: !!online.url, far: farView() }),
   refresh: () => { refreshGames(); },
   addGame: async () => {
     const [exe] = await pick({ title: 'Startdatei des Spiels wählen', filters: [{ name: 'Programm', extensions: ['exe'] }], properties: ['openFile'] }); if (!exe) return null;
@@ -309,6 +339,7 @@ const api = {
   cleanBackups: async () => { const active = new Set(mods.items.filter((m) => m.record?.length || m.busy).map((m) => m.id)); for (const n of await fs.promises.readdir(mods.backups).catch(() => [])) if (!active.has(n)) await shell.trashItem(path.join(mods.backups, n)); },
   saveClip: async (data) => { const dir = path.join(HOME, 'Clips'); fs.mkdirSync(dir, { recursive: true }); const f = path.join(dir, `Clip ${new Date().toLocaleString('sv').replace(/:/g, '-')}.webm`); await fs.promises.writeFile(f, Buffer.from(data)); return f; },
   link: (url) => { if (/^https?:\/\//.test(url)) return shell.openExternal(url); },
+  limit: (max) => (limit && Date.now() - limit.at < (Number(max) || 0) ? limit : loadLimit()),
   testMore: (modId) => { const t = tests.get(modId); if (t) setTest(modId, null, minutes((t.until - Date.now()) / 60000 + 5, 5)); },
   testStop: (modId) => { if (tests.has(modId)) failed.set(modId, 'The person ended this test. Do not start it again unless they ask for it.'); return stopMix(modId); },
   overlay: (on) => { on ? showOverlay() : overlay?.hide(); }, showMain: (chatId) => { showWindow(); overlay?.hide(); if (chatId) emit('open-chat', chatId); },
