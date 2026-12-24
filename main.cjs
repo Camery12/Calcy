@@ -2,6 +2,7 @@ const { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, Notification, gl
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
+const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const { readJson, writeJson } = require('./lib/store.cjs');
@@ -25,7 +26,7 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'calcy', privileges: { standard:
 if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
 fs.mkdirSync(DATA, { recursive: true });
 
-const settings = { projectsDir: path.join(HOME, 'Projekte'), notifications: true, closeToTray: true, hotkey: true, autostart: false, shopArt: true, updates: true, model: 'default', mode: 'acceptEdits', short: true, welcomed: false, ...readJson(path.join(DATA, 'settings.json'), {}) };
+const settings = { projectsDir: path.join(HOME, 'Projekte'), notifications: true, closeToTray: true, hotkey: true, autostart: false, shopArt: true, updates: true, testOverlay: true, model: 'default', mode: 'default', short: true, welcomed: false, ...readJson(path.join(DATA, 'settings.json'), {}) };
 const library = { games: [], manual: [], hidden: [], likes: [], plays: {}, accepted: [], ...readJson(path.join(DATA, 'games.json'), {}) };
 const saveLibrary = () => writeJson(path.join(DATA, 'games.json'), library);
 let win, overlay, tray, bridge, scanning = false, quitting = false;
@@ -34,7 +35,7 @@ const getGame = (id) => library.games.find((g) => g.id === id) || null;
 // Auf dem Laufwerk des Spiels, damit große Kopien nicht C: füllen.
 let copyAt = 0; const copyHome = (g) => { const r = path.parse(path.resolve(g.dir)).root; if (/^[a-z]:\\$/i.test(r) && r.toLowerCase() !== path.parse(path.resolve(HOME)).root.toLowerCase()) { const d = path.join(r, 'Calcy-Spielkopien'); try { fs.mkdirSync(d, { recursive: true }); return d; } catch {} } return path.join(HOME, 'Spielkopien'); };
 const mods = new Mods({ home: HOME, getGame, isRunning: async (g) => (await running(g)).length > 0, copyRoot: copyHome, onCopy: (c) => { if (c && Date.now() - copyAt < 250 && c.done < c.total) return; copyAt = Date.now(); emit('copy', c?.total > 5e7 ? c : null); } });
-const modView = (m) => { const { record, root, copy, ...v } = m; return { ...v, cover: ['cover.png', 'cover.jpg'].find((f) => fs.existsSync(path.join(mods.dir, m.id, f))) || null }; };
+const modView = (m) => { const { record, root, copy, guests, ...v } = m; v.guests = (guests || []).map((g) => g.game); return { ...v, cover: ['cover.png', 'cover.jpg'].find((f) => fs.existsSync(path.join(mods.dir, m.id, f))) || null }; };
 const sendMods = () => emit('mods', mods.items.map(modView));
 
 const catalog = new Catalog();
@@ -55,7 +56,7 @@ const chats = new Chats({
   home: HOME, getGame, getFar: (id) => far.get(id), settings: () => settings, emit,
   getMod: (id) => { const m = mods.items.find((x) => x.id === id); return m && { ...m, path: path.join(mods.dir, id) }; },
   mcpConfig: (chatId) => { const f = path.join(DATA, 'mcp', `${chatId}.json`); writeJson(f, { mcpServers: { calcy: { command: process.execPath, args: [path.join(__dirname, 'mcp.cjs')], env: { ELECTRON_RUN_AS_NODE: '1', CALCY_BRIDGE: path.join(DATA, 'bridge.json'), CALCY_CHAT_KEY: bridge.chatKey(chatId) } } } }); return f; },
-  copyDirs: () => [...new Set(mods.items.filter((m) => m.copy).map((m) => path.dirname(m.copy)))],
+  copyDirs: () => [...new Set(mods.items.flatMap((m) => mods.parts(m)).filter((p) => p.at.copy).map((p) => path.dirname(p.at.copy)))],
   onDone: (c) => { fs.rmSync(path.join(DATA, 'mcp', `${c.id}.json`), { force: true }); notify(c.status === 'done' ? 'Claude ist fertig' : 'Claude braucht dich', c.title, c.id); },
 });
 function notify(title, body, chatId) {
@@ -69,7 +70,7 @@ async function refreshGames() {
   try {
     const found = await scanGames(library.manual);
     // Ist ein Laufwerk kurz weg, dürfen aktive Mods ihr Spiel nicht verlieren.
-    for (const old of library.games) if (!found.some((g) => g.id === old.id) && mods.items.some((m) => m.game === old.id && (m.enabled || m.record?.length))) found.push({ ...old, missing: true });
+    for (const old of library.games) if (!found.some((g) => g.id === old.id) && mods.items.some((m) => (m.game === old.id || m.guests?.some((x) => x.game === old.id)) && (m.enabled || m.record?.length))) found.push({ ...old, missing: true });
     library.games = found; saveLibrary(); art.load(found).catch(() => {}); emit('games', gamesView());
   } finally { scanning = false; emit('scanning', false); }
 }
@@ -80,7 +81,7 @@ async function playGame(gameId, modId = null, { acceptAntiCheat = false } = {}) 
   let game = getGame(gameId); const mod = modId && mods.get(modId);
   if (mod?.kind === 'standalone') {
     const dir = path.join(mods.dir, mod.id, 'files');
-    return player.start({ game: { id: `mod:${mod.id}`, dir }, modId, title: mod.title, exe: path.join(dir, mod.exe), onEnd: (s) => { mods.addPlay(modId, s); if (s) tellPlayed(mod); sendMods(); } });
+    return player.start({ game: { id: `mod:${mod.id}`, dir }, modId, title: mod.title, exe: path.join(dir, mod.exe), onEnd: (s) => { endTest(mod.id); mods.addPlay(modId, s); if (s) tellPlayed(mod); sendMods(); } });
   }
   if (!game) throw new Error('Das Spiel ist nicht installiert.');
   if (player.sessions.has(gameId)) throw new Error(`${game.name} läuft schon.`);
@@ -90,84 +91,122 @@ async function playGame(gameId, modId = null, { acceptAntiCheat = false } = {}) 
     emit('games', gamesView()); sendMods();
   };
   if (!modId) { const n = await mods.original(gameId); if (n.length) emit('toast', { text: n.join('\n') }); return player.start({ game, title: game.name, onEnd }); }
-  // Ein Mix läuft immer in seiner eigenen Kopie, direkt über deren Startdatei.
-  const rel = game.exe && path.relative(game.dir, game.exe);
-  if (game.processHint !== 'minecraft' && (!rel || rel.startsWith('..') || path.isAbsolute(rel))) throw new Error(`Calcy kennt die Startdatei von ${game.name} nicht und kann darum keine Kopie starten.`);
-  const notes = await checked(modId, true); if (notes.length) emit('toast', { text: notes.join('\n') });
-  const dir = mods.get(modId).copy;
-  if (game.processHint === 'minecraft') throw new Error(`Die Kopie liegt bereit: ${dir}. Minecraft startet nur über seinen eigenen Launcher. Trag den Ordner dort bei deiner Installation als Spielverzeichnis ein.`);
-  const exe = path.join(dir, rel), env = {};
-  if (/^\d+$/.test(game.appId || '')) {
-    // So startet ein Steam-Spiel aus einem anderen Ordner. Steam muss laufen und prüft weiter, ob dir das Spiel gehört.
-    Object.assign(env, { SteamAppId: game.appId, SteamGameId: game.appId }); const f = path.join(path.dirname(exe), 'steam_appid.txt'); if (!fs.existsSync(f)) fs.writeFileSync(f, game.appId);
-    const on = async () => (await processes())?.some((p) => /\\steam\.exe$/i.test(p.exe));
-    if (!await on()) { await openUri('steam://open/main'); for (let i = 0; i < 20 && !await on(); i++) await sleep(2000); await sleep(6000); }
+  // Ein Mix läuft immer in eigenen Kopien, direkt über deren Startdateien. Gastspiele zuerst, damit ihre Seite der Verbindung bereit ist.
+  if (acceptAntiCheat) { for (const g of mod.guests || []) if (!library.accepted.includes(g.game)) library.accepted.push(g.game); saveLibrary(); }
+  const parts = mods.parts(mod).map((p) => { const g = getGame(p.game); return { ...p, info: g, rel: g?.exe && path.relative(g.dir, g.exe) }; });
+  for (const { info: g, rel, guest } of parts) {
+    if (!g) throw new Error('Für diesen Mix müssen alle seine Spiele installiert sein. Eins davon fehlt.');
+    if (guest && player.sessions.has(g.id)) throw new Error(`${g.name} läuft schon.`);
+    if (g.processHint !== 'minecraft' && (!rel || rel.startsWith('..') || path.isAbsolute(rel))) throw new Error(`Calcy kennt die Startdatei von ${g.name} nicht und kann darum keine Kopie starten.`);
   }
+  const notes = await checked(modId, true); if (notes.length) emit('toast', { text: notes.join('\n') });
+  const live = mods.parts(mods.get(modId)).map((p, i) => ({ ...parts[i], dir: p.at.copy }));
+  if (game.processHint === 'minecraft') throw new Error(`Die Kopie liegt bereit: ${live[0].dir}. Minecraft startet nur über seinen eigenen Launcher. Trag den Ordner dort bei deiner Installation als Spielverzeichnis ein.`);
+  // Darüber finden die Mods beider Spiele zueinander und zu den Originaldateien, auf jedem PC neu.
+  const link = { CALCY_LINK: `calcy-${crypto.randomBytes(12).toString('hex')}`, CALCY_GAMES: JSON.stringify(Object.fromEntries(live.map((p) => [p.game, { name: p.info.name, dir: p.info.dir, copy: p.dir, role: p.guest ? 'guest' : 'host' }]))) };
   failed.delete(modId);
-  await player.start({ game: { ...game, dir }, orig: game, modId, title: mod.title, exe, env, onEnd, onFail: (why) => { const text = why === 'original' ? `${game.name} hat sich selbst neu gestartet, und zwar das Original ohne Mod. Dieses Spiel lässt sich nicht aus einer Kopie spielen.` : `${mod.title} ist nicht gestartet.`; failed.set(modId, text); emit('toast', { text, bad: true }); } });
+  const closeGuests = () => { for (const s of [...player.sessions.values()]) if (s.modId === modId && s.guest) player.stop(s.gameId).catch(() => {}); };
+  const say = (text) => { failed.set(modId, [failed.get(modId), text].filter(Boolean).join(' ')); emit('toast', { text, bad: true }); };
+  try {
+    for (const p of [...live.filter((x) => x.guest), live[0]]) {
+      if (p.info.processHint === 'minecraft') { emit('toast', { text: `Starte Minecraft jetzt selbst mit diesem Spielverzeichnis: ${p.dir}` }); continue; }
+      const env = { ...link, ...await steamEnv(p.info, path.join(p.dir, p.rel)) };
+      await player.start({ game: { ...p.info, dir: p.dir }, orig: p.info, modId, guest: !!p.guest, title: p.guest ? `${mod.title}: ${p.info.name}` : mod.title, exe: path.join(p.dir, p.rel), env, onEnd: async (sec) => { if (p.guest) return; endTest(modId); closeGuests(); await onEnd(sec); },
+        onFail: (why) => say(why === 'original' ? `${p.info.name} hat sich selbst neu gestartet, und zwar das Original ohne Mod. Dieses Spiel lässt sich nicht aus einer Kopie spielen.` : `${p.guest ? p.info.name : mod.title} ist nicht gestartet.`) });
+    }
+  } catch (e) { closeGuests(); throw e; }
+}
+// So startet ein Steam-Spiel aus einem anderen Ordner. Steam muss laufen und prüft weiter, ob dir das Spiel gehört.
+async function steamEnv(game, exe) {
+  if (!/^\d+$/.test(game.appId || '')) return {};
+  const f = path.join(path.dirname(exe), 'steam_appid.txt'); if (!fs.existsSync(f)) fs.writeFileSync(f, game.appId);
+  const on = async () => (await processes())?.some((p) => /\\steam\.exe$/i.test(p.exe));
+  if (!await on()) { await openUri('steam://open/main'); for (let i = 0; i < 20 && !await on(); i++) await sleep(2000); await sleep(6000); }
+  return { SteamAppId: game.appId, SteamGameId: game.appId };
 }
 let fresh = null;
 async function lookForUpdate(asked) {
   if (!asked && !settings.updates) return null;
   try { fresh = await update.check({ repo: require('./package.json').calcyRepo, version: app.getVersion(), base: process.env.CALCY_UPDATES }); emit('update', fresh); return fresh; } catch (e) { if (asked) throw e.name === 'Error' ? e : new Error('Keine Verbindung zu GitHub.'); return null; }
 }
+// Ein Test von Claude: Er legt die Zeit fest, die Person sieht sie im Overlay und kann verlängern oder beenden.
+const tests = new Map(), testsView = () => [...tests.values()].map(({ timer, opened, ...t }) => t);
+const minutes = (v, d) => Math.min(60, Math.max(1, Number.isFinite(+v) && +v > 0 ? +v : d));
+function setTest(modId, chatId, min) {
+  const old = tests.get(modId); clearTimeout(old?.timer);
+  const t = { ...old, modId, chatId: chatId || old?.chatId, title: mods.get(modId).title, until: Date.now() + min * 60000 };
+  t.timer = setTimeout(() => { failed.set(modId, 'The test time you chose is over, so Calcy closed the game. Report what you saw, or call play again if you really need another test.'); stopMix(modId); }, min * 60000);
+  tests.set(modId, t); if (!old && t.chatId && settings.testOverlay) t.opened = showOverlay(true); emit('tests', testsView());
+}
+function endTest(modId) { const t = tests.get(modId); if (!t) return; clearTimeout(t.timer); tests.delete(modId); emit('tests', testsView()); if (t.opened && !tests.size && !chats.waiting(t.chatId) && !overlay?.isFocused()) overlay?.hide(); }
+const stopMix = (modId) => Promise.all([...player.sessions.values()].filter((s) => s.modId === modId).map((s) => player.stop(s.gameId))).catch((e) => emit('toast', { text: e.message, bad: true }));
 const failed = new Map(), sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Fenster eines laufenden Mixes. Originale und andere Programme sieht und bedient Claude hierüber nie.
-async function modWindow(modId, steps) {
-  const m = mods.get(modId), s = [...player.sessions.values()].find((x) => x.modId === modId);
-  if (!s) throw new Error(failed.get(modId) || 'This mashup is not running. Call play first, or game_log to see why it closed.');
-  const pids = (await running({ dir: m.kind === 'standalone' ? path.join(mods.dir, m.id, 'files') : m.copy })).map((p) => p.pid);
+// Der Teil eines Mixes, den Claude meint: ohne Angabe das Hauptspiel.
+function partOf(modId, gameId) { const m = mods.get(modId), p = mods.parts(m).find((x) => (gameId ? x.game === gameId : !x.guest)); if (!p) throw new Error('This game is not part of the mashup.'); return { m, p, dir: m.kind === 'standalone' ? p.src : p.at.copy }; }
+const sessionOf = (modId, p) => [...player.sessions.values()].find((x) => x.modId === modId && (p.guest ? x.guest && x.gameId === p.game : !x.guest));
+async function modWindow(modId, steps, gameId) {
+  const { m, p, dir } = partOf(modId, gameId), s = sessionOf(modId, p);
+  if (!s && !(p.guest && getGame(p.game)?.processHint === 'minecraft')) throw new Error(failed.get(modId) || 'This mashup is not running. Call play first, or game_log to see why it closed.');
+  const pids = (await running({ dir })).map((x) => x.pid);
   return pids.length ? { ...await fenster.run({ pids, steps }), m } : { hwnd: null, m };
 }
-async function lookAt(modId, wait) {
+async function lookAt(modId, wait, gameId) {
   const until = Date.now() + Math.min(60, Math.max(0, Number(wait) || 0)) * 1000; let w;
-  while (true) { w = await modWindow(modId); if ((w.hwnd && !w.minimized) || Date.now() >= until) break; await sleep(1500); }
+  while (true) { w = await modWindow(modId, undefined, gameId); if ((w.hwnd && !w.minimized) || Date.now() >= until) break; await sleep(1500); }
   if (!w.hwnd) throw new Error('The game has no window yet. Try again with wait_seconds.'); if (w.minimized) throw new Error('The game window is minimized. game_input brings it back.');
   const src = (await desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: 1280, height: 800 } })).find((x) => x.id.split(':')[1] === w.hwnd);
   if (!src || src.thumbnail.isEmpty()) throw new Error('Windows gives no picture of this window. Exclusive fullscreen cannot be captured; use windowed or borderless mode.');
   const { width, height } = src.thumbnail.getSize(); return { image: src.thumbnail.toJPEG(80).toString('base64'), note: `${w.m.title}, ${width}x${height}` };
 }
-async function gameLog(modId) {
-  const m = mods.get(modId), dir = m.kind === 'standalone' ? path.join(mods.dir, m.id, 'files') : m.copy; if (!dir || !fs.existsSync(dir)) throw new Error('This mashup has not been started yet.');
+async function gameLog(modId, gameId) {
+  const { p, dir } = partOf(modId, gameId); if (!dir || !fs.existsSync(dir)) throw new Error('This mashup has not been started yet.');
   const cand = ['BepInEx/LogOutput.log', 'MelonLoader/Latest.log', 'logs/latest.log', 'output_log.txt'].map((f) => path.join(dir, f));
   const add = (d) => { try { for (const n of fs.readdirSync(d)) if (/\.log$/i.test(n)) cand.push(path.join(d, n)); } catch {} }; add(dir);
   for (const n of fs.readdirSync(dir)) { add(path.join(dir, n, 'Binaries', 'Win64')); add(path.join(dir, n, 'Saved', 'Logs')); if (/_Data$/.test(n)) try { const [co, prod] = fs.readFileSync(path.join(dir, n, 'app.info'), 'utf8').split(/\r?\n/); if (co && prod) cand.push(path.join(os.homedir(), 'AppData', 'LocalLow', co, prod, 'Player.log')); } catch {} }
   const logs = [...new Set(cand)].map((f) => { try { return { f, t: fs.statSync(f).mtimeMs }; } catch { return null; } }).filter(Boolean).sort((a, b) => b.t - a.t).slice(0, 4);
   const tail = (f) => { const fd = fs.openSync(f, 'r'); try { const n = fs.fstatSync(fd).size, b = Buffer.alloc(Math.min(n, 7000)); fs.readSync(fd, b, 0, b.length, n - b.length); return b.toString('utf8'); } finally { fs.closeSync(fd); } };
-  return { running: [...player.sessions.values()].some((x) => x.modId === modId), failed: failed.get(modId), copy: dir, logs: logs.map((l) => ({ file: l.f, changed: new Date(l.t).toLocaleString('sv'), tail: tail(l.f) })) };
+  return { running: !!sessionOf(modId, p), failed: failed.get(modId), copy: dir, logs: logs.map((l) => ({ file: l.f, changed: new Date(l.t).toLocaleString('sv'), tail: tail(l.f) })) };
 }
-const checked = (id, on) => { const m = mods.get(id); return mods.setEnabled(id, on, { acceptAntiCheat: library.accepted.includes(m.game) }).finally(sendMods); };
+const checked = (id, on) => { return mods.setEnabled(id, on, { acceptAntiCheat: (g) => library.accepted.includes(g) }).finally(sendMods); };
 
 async function fromClaude(method, a, chatId) {
-  const brief = (g) => ({ id: g.id, name: g.name, launcher: g.launcher, engine: g.engine, antiCheat: g.antiCheat, onlineOnly: g.locked, loaders: g.loaders, dir: g.dir });
+  const brief = (g) => ({ id: g.id, name: g.name, launcher: g.launcher, engine: g.engine, vrFiles: !!g.vr, antiCheat: g.antiCheat, onlineOnly: g.locked, loaders: g.loaders, dir: g.dir });
   switch (method) {
     case 'calcy_status': return { running: player.list(), enabled: mods.items.filter((m) => m.enabled).map((m) => ({ id: m.id, title: m.title, game: m.game })), projects: settings.projectsDir };
     case 'list_games': return library.games.filter((g) => !a.query || g.name.toLowerCase().includes(String(a.query).toLowerCase())).map(brief);
     case 'inspect_game': { const g = getGame(a.game_id); if (!g) throw new Error('Unknown game id'); return { ...brief(g), exe: g.exe, protectedFolder: !!g.protectedDir, entries: fs.readdirSync(g.dir).slice(0, 200), mods: mods.items.filter((m) => m.game === g.id).map((m) => ({ id: m.id, title: m.title, version: m.version, copyReady: m.enabled })) }; }
-    case 'list_mods': return mods.items.map((m) => ({ id: m.id, title: m.title, version: m.version, game: m.game, games: m.games, kind: m.kind, copyReady: m.enabled, copyDir: m.copy || undefined }));
+    case 'list_mods': return mods.items.map((m) => ({ id: m.id, title: m.title, version: m.version, game: m.game, games: m.games, kind: m.kind, copyReady: m.enabled, copyDir: m.copy || undefined, guests: m.guests?.length ? m.guests.map((g) => ({ game: g.game, copyDir: g.copy || undefined })) : undefined }));
     case 'package_mod': {
       if (!path.isAbsolute(a.files_dir || '') || !fs.existsSync(a.files_dir)) throw new Error('files_dir must be an existing absolute path');
       const chat = chatId && chats.get(chatId), src = mods.items.find((m) => m.id === (a.mod_id || chat?.modId)), foreign = src?.online && !src.online.mine;
       if (foreign && !src.online.remix) throw new Error('The creator of this mashup does not allow modified versions.');
       const old = foreign ? null : src; // Fremdes bleibt unverändert, der Umbau wird ein eigener Mod.
       if (a.mod_id && !src) throw new Error('Unknown mod_id');
+      const base = a.base_game || src?.game || chat?.games[0];
       const tmp = fs.mkdtempSync(path.join(DATA, 'paket-'));
       try {
         await walk(a.files_dir); fs.cpSync(a.files_dir, path.join(tmp, 'files'), { recursive: true });
+        const guests = Array.isArray(a.guests) ? a.guests.map((g) => String(g.game_id)) : (src?.guests || []).map((g) => g.game);
+        for (const g of guests) {
+          if (!getGame(g)) throw new Error(`Unknown guest game id: ${g}`); if (g === base) throw new Error('A guest game must differ from base_game');
+          const from = Array.isArray(a.guests) ? a.guests.find((x) => String(x.game_id) === g).files_dir : path.join(mods.dir, src.id, 'gast', slug(g)), to = path.join(tmp, 'gast', slug(g));
+          if (from && fs.existsSync(from)) { if (!path.isAbsolute(from)) throw new Error('files_dir of a guest must be absolute'); await walk(from); fs.cpSync(from, to, { recursive: true }); } else if (Array.isArray(a.guests)) throw new Error(`files_dir of guest ${g} does not exist`);
+        }
         if (a.cover) { const ext = path.extname(a.cover).toLowerCase(); if (!['.png', '.jpg', '.jpeg'].includes(ext)) throw new Error('cover must be PNG or JPG'); fs.copyFileSync(a.cover, path.join(tmp, ext === '.png' ? 'cover.png' : 'cover.jpg')); }
-        const base = a.base_game || src?.game || chat?.games[0];
-        writeJson(path.join(tmp, 'calcy.json'), { uid: old?.id, title: a.title, description: a.description, version: (old?.version || 0) + 1, games: [base, ...(a.games || src?.games || chat?.games || [])].filter(Boolean), kind: a.kind || old?.kind, exe: a.exe || old?.exe, multiplayer: a.multiplayer ?? old?.multiplayer });
+        writeJson(path.join(tmp, 'calcy.json'), { uid: old?.id, title: a.title, description: a.description, version: (old?.version || 0) + 1, games: [base, ...(a.games || src?.games || chat?.games || [])].filter(Boolean), kind: a.kind || old?.kind, exe: a.exe || old?.exe, guests, multiplayer: a.multiplayer ?? old?.multiplayer });
         const m = await mods.importPackage(tmp, a.kind === 'standalone' ? null : base, { made: true, basedOn: foreign ? src.online.id : null });
         if (chat) chats.patch(chatId, { modId: m.id }); sendMods();
         return { id: m.id, version: m.version, files: m.fileCount, next: 'Call play with this mod_id to test it.' };
       } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
     }
     case 'set_mod_enabled': return { ok: true, notes: await checked(a.mod_id, !!a.enabled) };
-    case 'play': if (!!a.mod_id === !!a.game_id) throw new Error('Pass exactly one of mod_id or game_id'); await playGame(a.mod_id ? mods.get(a.mod_id).game : a.game_id, a.mod_id || null); if (!a.mod_id) return { started: true }; for (let i = 0; i < 45; i++) { const s = [...player.sessions.values()].find((x) => x.modId === a.mod_id); if (!s) throw new Error(failed.get(a.mod_id) || 'The game closed right after starting. Read game_log.'); if (s.seen) return { running: true, next: 'Call look_at_game with wait_seconds, then game_log.' }; await sleep(2000); } return { running: false, note: 'Still starting. Try look_at_game.' };
-    case 'look_at_game': return lookAt(String(a.mod_id), a.wait_seconds);
-    case 'game_input': { const list = fenster.steps(a.steps), w = await modWindow(String(a.mod_id), list); if (!w.hwnd) throw new Error('The game has no window yet.'); if (w.ok) return { done: true }; throw new Error({ SWITCHED: 'The person switched to another window, so the input stopped. Do not fight for the focus.', NOFOCUS: 'The game window could not be brought to the front. The person is probably busy with something else.' }[w.error] || w.error || 'Input failed'); }
-    case 'game_log': return gameLog(String(a.mod_id));
-    case 'stop_game': { const s = player.sessions.get(a.game_id) || [...player.sessions.values()].find((x) => x.modId === a.game_id); if (!s) throw new Error('This game was not started through Calcy'); await player.stop(s.gameId); for (let i = 0; i < 20 && player.sessions.get(s.gameId) === s; i++) await sleep(1000); if (player.sessions.get(s.gameId) === s) throw new Error('The game is still closing. Try again in a moment.'); } return { stopped: true };
+    case 'play': if (!!a.mod_id === !!a.game_id) throw new Error('Pass exactly one of mod_id or game_id'); await playGame(a.mod_id ? mods.get(a.mod_id).game : a.game_id, a.mod_id || null); if (a.mod_id && [...player.sessions.values()].some((x) => x.modId === a.mod_id)) setTest(a.mod_id, chatId, minutes(a.test_minutes, 5)); if (!a.mod_id) return { started: true }; for (let i = 0; i < 45; i++) { const s = [...player.sessions.values()].find((x) => x.modId === a.mod_id && !x.guest); if (!s) throw new Error(failed.get(a.mod_id) || 'The game closed right after starting. Read game_log.'); const wait = [...player.sessions.values()].some((x) => x.modId === a.mod_id && !x.seen); if (!wait) { const gs = mods.get(a.mod_id).guests || [], off = gs.filter((g) => !player.sessions.get(g.game)?.seen).map((g) => g.game); return { running: true, ...(gs.length ? { guestsRunning: gs.map((g) => g.game).filter((g) => !off.includes(g)), guestsNotRunning: off } : {}), next: 'Call look_at_game with wait_seconds, then game_log. For a guest game pass its game_id too.' }; } await sleep(2000); } return { running: false, note: 'Still starting. Try look_at_game.' };
+    case 'look_at_game': return lookAt(String(a.mod_id), a.wait_seconds, a.game_id);
+    case 'test_time': if (!tests.has(a.mod_id)) throw new Error('No test is running for this mashup.'); setTest(a.mod_id, null, minutes(a.minutes, 5)); return { minutesLeft: minutes(a.minutes, 5) };
+    case 'game_input': { for (let i = 0; i < 20 && overlay?.isFocused(); i++) await sleep(1000); if (overlay?.isFocused()) throw new Error('The person is writing in the overlay. Wait for the message, then go on.'); const list = fenster.steps(a.steps), w = await modWindow(String(a.mod_id), list, a.game_id); if (!w.hwnd) throw new Error('The game has no window yet.'); if (w.ok) return { done: true }; throw new Error({ SWITCHED: 'The person switched to another window, so the input stopped. Do not fight for the focus.', NOFOCUS: 'The game window could not be brought to the front. The person is probably busy with something else.' }[w.error] || w.error || 'Input failed'); }
+    case 'game_log': return gameLog(String(a.mod_id), a.game_id);
+    case 'stop_game': { const s = player.sessions.get(a.game_id) || [...player.sessions.values()].find((x) => x.modId === a.game_id && !x.guest) || [...player.sessions.values()].find((x) => x.modId === a.game_id); if (!s) throw new Error('This game was not started through Calcy'); const open = () => player.sessions.get(s.gameId) === s || (!s.guest && s.modId && [...player.sessions.values()].some((x) => x.modId === s.modId)); await player.stop(s.gameId); for (let i = 0; i < 25 && open(); i++) await sleep(1000); if (open()) throw new Error('The game is still closing. Try again in a moment.'); } return { stopped: true };
     case 'ask_person': if (!chatId) throw new Error('Only inside a Calcy chat'); return chats.question(chatId, a.question, a.options);
     case 'ask_permission': if (!chatId) throw new Error('Only inside a Calcy chat'); return chats.ask(chatId, String(a.tool_name), a.input);
     default: throw new Error('Unknown method');
@@ -177,7 +216,7 @@ async function fromClaude(method, a, chatId) {
 const dirSize = async (dir) => { let n = 0; try { for (const e of await fs.promises.readdir(dir, { withFileTypes: true, recursive: true })) if (e.isFile()) n += (await fs.promises.stat(path.join(e.parentPath, e.name)).catch(() => ({ size: 0 }))).size; } catch {} return n; };
 const pick = async (options) => { const r = await dialog.showOpenDialog(win, options); return r.canceled ? [] : r.filePaths; };
 const api = {
-  state: () => ({ version: app.getVersion(), update: fresh, games: gamesView(), mods: mods.items.map(modView), chats: chats.list(), sessions: player.list(), settings, scanning, me: online.me(), hasServer: !!online.url, far: farView() }),
+  state: () => ({ version: app.getVersion(), update: fresh, tests: testsView(), games: gamesView(), mods: mods.items.map(modView), chats: chats.list(), sessions: player.list(), settings, scanning, me: online.me(), hasServer: !!online.url, far: farView() }),
   refresh: () => { refreshGames(); },
   addGame: async () => {
     const [exe] = await pick({ title: 'Startdatei des Spiels wählen', filters: [{ name: 'Programm', extensions: ['exe'] }], properties: ['openFile'] }); if (!exe) return null;
@@ -196,7 +235,7 @@ const api = {
   stopGame: (id) => player.stop(id),
   chooseMod: async () => (await pick({ title: 'Mod auswählen', filters: [{ name: 'Mods', extensions: ['calcy', 'zip', '7z', 'rar'] }], properties: ['openFile'] }))[0] || null,
   importMod: async (file, gameId) => { const m = await mods.importPackage(file, gameId); sendMods(); return m.id; },
-  enableMod: (id, on, opts) => { const m = mods.get(id); if (opts?.acceptAntiCheat && !library.accepted.includes(m.game)) { library.accepted.push(m.game); saveLibrary(); } return checked(id, on); },
+  enableMod: (id, on, opts) => { const m = mods.get(id); if (opts?.acceptAntiCheat) { for (const p of mods.parts(m)) if (!library.accepted.includes(p.game)) library.accepted.push(p.game); saveLibrary(); } return checked(id, on); },
   patchMod: (id, p) => { mods.patch(id, p); sendMods(); },
   removeMod: async (id) => { await mods.remove(id); sendMods(); },
   openMod: (id) => { mods.get(id); return shell.openPath(path.join(mods.dir, id)); },
@@ -258,18 +297,20 @@ const api = {
     return api.agent();
   },
   set: (key, value) => {
-    const kinds = { notifications: 'boolean', closeToTray: 'boolean', hotkey: 'boolean', autostart: 'boolean', shopArt: 'boolean', updates: 'boolean', welcomed: 'boolean', short: 'boolean', model: MODEL, mode: ['default', 'acceptEdits', 'auto'] }, k = kinds[key];
+    const kinds = { notifications: 'boolean', closeToTray: 'boolean', hotkey: 'boolean', autostart: 'boolean', shopArt: 'boolean', updates: 'boolean', testOverlay: 'boolean', welcomed: 'boolean', short: 'boolean', model: MODEL, mode: ['default', 'acceptEdits', 'auto'] }, k = kinds[key];
     if (!k || (Array.isArray(k) ? !k.includes(value) : k instanceof RegExp ? !k.test(value) : typeof value !== k)) throw new Error('Ungültige Einstellung.');
     settings[key] = value; writeJson(path.join(DATA, 'settings.json'), settings);
     if (key === 'autostart') app.setLoginItemSettings({ openAtLogin: value, args: ['--versteckt'] }); if (key === 'hotkey') hotkey(); emit('settings', settings);
   },
   chooseProjects: async () => { const [d] = await pick({ title: 'Ordner für neue Projekte', properties: ['openDirectory', 'createDirectory'] }); if (d) { settings.projectsDir = d; writeJson(path.join(DATA, 'settings.json'), settings); emit('settings', settings); } },
-  storage: async () => { const [p, m, b, c, ...k] = await Promise.all([settings.projectsDir, mods.dir, mods.backups, path.join(HOME, 'Clips'), ...mods.items.filter((x) => x.copy).map((x) => x.copy)].map(dirSize)); return { projects: p, mods: m, backups: b, clips: c, copies: k.reduce((x, y) => x + y, 0) }; },
+  storage: async () => { const [p, m, b, c, ...k] = await Promise.all([settings.projectsDir, mods.dir, mods.backups, path.join(HOME, 'Clips'), ...mods.items.flatMap((m) => mods.parts(m)).filter((p) => p.at.copy).map((p) => p.at.copy)].map(dirSize)); return { projects: p, mods: m, backups: b, clips: c, copies: k.reduce((x, y) => x + y, 0) }; },
   openStorage: (which) => { const d = { projects: settings.projectsDir, mods: mods.dir, backups: mods.backups, clips: path.join(HOME, 'Clips'), copies: mods.items.find((x) => x.copy) ? path.dirname(mods.items.find((x) => x.copy).copy) : path.join(HOME, 'Spielkopien') }[which]; if (!d) return; fs.mkdirSync(d, { recursive: true }); return shell.openPath(d); },
   // Nur alte Reste löschen, nie Sicherungen von gerade aktiven Mods.
   cleanBackups: async () => { const active = new Set(mods.items.filter((m) => m.record?.length || m.busy).map((m) => m.id)); for (const n of await fs.promises.readdir(mods.backups).catch(() => [])) if (!active.has(n)) await shell.trashItem(path.join(mods.backups, n)); },
   saveClip: async (data) => { const dir = path.join(HOME, 'Clips'); fs.mkdirSync(dir, { recursive: true }); const f = path.join(dir, `Clip ${new Date().toLocaleString('sv').replace(/:/g, '-')}.webm`); await fs.promises.writeFile(f, Buffer.from(data)); return f; },
   link: (url) => { if (/^https?:\/\//.test(url)) return shell.openExternal(url); },
+  testMore: (modId) => { const t = tests.get(modId); if (t) setTest(modId, null, minutes((t.until - Date.now()) / 60000 + 5, 5)); },
+  testStop: (modId) => { if (tests.has(modId)) failed.set(modId, 'The person ended this test. Do not start it again unless they ask for it.'); return stopMix(modId); },
   overlay: (on) => { on ? showOverlay() : overlay?.hide(); }, showMain: (chatId) => { showWindow(); overlay?.hide(); if (chatId) emit('open-chat', chatId); },
 };
 ipcMain.handle('calcy:call', async (e, method, args) => {
@@ -285,13 +326,15 @@ function createWindow(hidden) {
   win.on('close', (e) => { if (!quitting && settings.closeToTray) { e.preventDefault(); win.hide(); } else if (!quitting) { e.preventDefault(); app.quit(); } });
 }
 const showWindow = () => { if (!win || win.isDestroyed()) createWindow(); if (win.isMinimized()) win.restore(); win.show(); win.focus(); };
-function showOverlay() {
+// quiet: zeigt das Overlay, ohne dem Spiel den Fokus zu nehmen. Meldet, ob es vorher zu war.
+function showOverlay(quiet) {
   if (!overlay || overlay.isDestroyed()) {
     const a = screen.getPrimaryDisplay().workArea;
-    overlay = new BrowserWindow({ width: 400, height: 560, x: a.x + a.width - 420, y: a.y + 20, frame: false, alwaysOnTop: true, skipTaskbar: true, show: false, backgroundColor: '#141414', title: 'Calcy Overlay', icon: ICON, webPreferences: prefs });
-    overlay.setAlwaysOnTop(true, 'screen-saver'); guard(overlay); overlay.loadURL(`${UI}#overlay`); overlay.on('close', (e) => { if (!quitting) { e.preventDefault(); overlay.hide(); } });
+    overlay = new BrowserWindow({ width: 300, height: 420, minWidth: 260, minHeight: 300, x: a.x + a.width - 316, y: a.y + 20, frame: false, alwaysOnTop: true, skipTaskbar: true, show: false, backgroundColor: '#141414', title: 'Calcy Overlay', icon: ICON, webPreferences: prefs });
+    overlay.setAlwaysOnTop(true, 'screen-saver'); overlay.setOpacity(0.78); overlay.on('focus', () => overlay.setOpacity(1)); overlay.on('blur', () => overlay.setOpacity(0.78)); guard(overlay); overlay.loadURL(`${UI}#overlay`); overlay.on('close', (e) => { if (!quitting) { e.preventDefault(); overlay.hide(); } });
   }
-  overlay.show(); overlay.focus();
+  const was = overlay.isVisible(); if (quiet === true) overlay.showInactive(); else { overlay.show(); overlay.focus(); }
+  return !was;
 }
 function hotkey() { globalShortcut.unregisterAll(); if (settings.hotkey) globalShortcut.register('Alt+C', () => (overlay?.isVisible() ? overlay.hide() : showOverlay())); }
 const openArg = (argv) => { const f = argv.find((x) => /\.calcy$/i.test(x) && fs.existsSync(x)); if (f) setTimeout(() => emit('import-file', path.resolve(f)), 800); const l = argv.map((x) => /^calcy:\/\/m\/([0-9a-f]{4,64})\/?$/.exec(x)).find(Boolean); if (l) setTimeout(() => emit('open-net', l[1]), 800); };
@@ -311,7 +354,7 @@ app.whenReady().then(async () => {
   bridge = await startBridge(fromClaude); writeJson(path.join(DATA, 'bridge.json'), { port: bridge.port, key: bridge.key });
   createWindow(process.argv.includes('--versteckt')); hotkey();
   tray = new Tray(nativeImage.createFromPath(ICON).resize({ width: 16, height: 16 })); tray.setToolTip('Calcy');
-  tray.setContextMenu(Menu.buildFromTemplate([{ label: 'Calcy öffnen', click: showWindow }, { label: 'Overlay (Alt+C)', click: showOverlay }, { type: 'separator' }, { label: 'Beenden', click: () => app.quit() }])); tray.on('click', showWindow);
+  tray.setContextMenu(Menu.buildFromTemplate([{ label: 'Calcy öffnen', click: showWindow }, { label: 'Overlay (Alt+C)', click: () => showOverlay() }, { type: 'separator' }, { label: 'Beenden', click: () => app.quit() }])); tray.on('click', showWindow);
   const fixed = await mods.recover().catch((e) => { emit('toast', { text: e.message, bad: true }); return []; }); if (fixed.length) setTimeout(() => emit('toast', { text: `Originalspiel wiederhergestellt: ${fixed.join(', ')}. Mods laufen ab jetzt in einer eigenen Kopie.` }), 1500);
   openArg(process.argv); art.load(library.games).catch(() => {}); art.loadFar([...far.values()]).catch(() => {}); refreshGames();
   if (!process.env.CALCY_HOME || process.env.CALCY_UPDATES) { lookForUpdate(); setInterval(lookForUpdate, 6 * 3600e3); }

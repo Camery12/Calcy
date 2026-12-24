@@ -94,3 +94,7 @@ body.over #app{grid-template-columns:1fr}body.over .side{display:none}body.over 
 .ask.q{border-color:#d97757}.ask.q .btn{justify-content:flex-start;text-align:left;white-space:normal;height:auto;min-height:40px;padding:9px 14px}
 .tog{color:var(--dim)}.tog[aria-checked=true]{color:#fff}.tog .ic{width:14px;height:14px}.tog[aria-checked=true] .ic{color:#d97757}
 .cico{flex:none;display:grid;place-items:center}
+.bar.test{flex-wrap:wrap}.bar.test>span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}.clock{font-variant-numeric:tabular-nums;font-size:17px}select.hot{color:#ffb4a6;outline:1px solid #e5543d}
+body.over .bar{padding:7px 12px;gap:8px}body.over .foot{flex-wrap:wrap}
+body.over{zoom:.85}body.over h2{font-size:15px}body.over .bar.test>span{flex:1 0 100%}body.over .ask .row{flex-wrap:wrap}body.over .gx .pic{width:34px;height:50px}
+body.over .gx{display:none}body.over .comp:not(:focus-within):not(:has(select.hot)) .foot{display:none}body.over .ask pre{max-height:90px;overflow:auto}

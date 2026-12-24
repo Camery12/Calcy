@@ -71,3 +71,16 @@ test('Update: nur neuere Version mit richtiger Prüfsumme', async () => {
     url = 'https://example.com/a.exe'; assert.equal(await check({ version: '0.4.1', base }), null); tag = 'v0.4.1'; assert.equal(await check({ version: '0.4.1', base }), null);
   } finally { s.close(); }
 });
+test('Passthrough: Gast bekommt eine eigene Kopie, beide Originale bleiben gleich', async () => {
+  const t = setup(), g2 = path.join(t.root, 'gastspiel'); fs.mkdirSync(g2); fs.writeFileSync(path.join(g2, 'g.txt'), 'gast original');
+  const two = { ...t.game, id: 'gast-1', name: 'Gastspiel', dir: g2, antiCheat: null }, has = { v: true };
+  const mods = new Mods({ home: path.join(t.root, 'home2'), getGame: (id) => (id === 'gast-1' ? (has.v ? two : null) : t.game), isRunning: async () => false });
+  const src = path.join(t.root, 'paket'); fs.mkdirSync(path.join(src, 'files'), { recursive: true }); fs.mkdirSync(path.join(src, 'gast/gast-1'), { recursive: true });
+  fs.writeFileSync(path.join(src, 'files/a.txt'), 'host mod'); fs.writeFileSync(path.join(src, 'gast/gast-1/g.txt'), 'gast mod'); fs.writeFileSync(path.join(src, 'calcy.json'), JSON.stringify({ title: 'Pass', games: [t.game.id], guests: ['gast-1'] }));
+  const m = await mods.importPackage(src); assert.deepEqual(m.guests.map((g) => g.game), ['gast-1']); assert.ok(m.games.includes('gast-1')); await mods.setEnabled(m.id, true);
+  const [host, guest] = mods.parts(mods.get(m.id)).map((p) => p.at.copy); assert.notEqual(host, guest);
+  assert.equal(fs.readFileSync(path.join(host, 'a.txt'), 'utf8'), 'host mod'); assert.equal(fs.readFileSync(path.join(guest, 'g.txt'), 'utf8'), 'gast mod'); assert.equal(t.read('a.txt'), 'original'); assert.equal(fs.readFileSync(path.join(g2, 'g.txt'), 'utf8'), 'gast original');
+  const out = path.join(t.root, 'x.calcy'); await mods.exportPackage(m.id, out); const n = await new Mods({ home: path.join(t.root, 'home3'), getGame: (id) => (id === 'gast-1' ? two : t.game), isRunning: async () => false }).importPackage(out); assert.equal(n.guests.length, 1);
+  has.v = false; await assert.rejects(mods.setEnabled(m.id, true), /alle seine Spiele/); has.v = true;
+  await mods.setEnabled(m.id, false); assert.ok(!fs.existsSync(host) && !fs.existsSync(guest));
+});

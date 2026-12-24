@@ -11,6 +11,8 @@ Calcy findet die Spiele auf deinem PC und baut mit Claude Mashups und Mods darau
 - Es findet Spiele aus Steam, Epic, Xbox, Minecraft und weiteren Launchern. Eigene Spiele fügst du selbst hinzu.
 - Claude baut deinen Mix im Chat, startet ihn, sieht ihn sich an und behebt Fehler.
 - Jeder Mix läuft in einer eigenen Kopie des Spiels. Dein Original bleibt unverändert.
+- Bei einem Passthrough laufen zwei Spiele gleichzeitig und sind verbunden. VR-Spiele sollen in VR bleiben.
+- Beim Testen siehst du im Overlay den Chat und die Restzeit und kannst Claude Dinge erlauben oder ablehnen.
 - Fertige Mashups kannst du als Datei teilen.
 - Calcy meldet neue Versionen und installiert sie, wenn du klickst.
 
