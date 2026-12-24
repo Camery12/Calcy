@@ -1,0 +1,4 @@
+// Rendert das eigene Logo als App-Symbol: electron build/icon.cjs
+const { app, BrowserWindow } = require('electron'); const fs = require('node:fs'); const path = require('node:path');
+app.whenReady().then(async () => { const w = new BrowserWindow({ width: 512, height: 512, show: false, frame: false, transparent: true, webPreferences: { offscreen: true } }); const art = fs.readFileSync(path.join(__dirname, '../ui/art.js'), 'utf8');
+  await w.loadURL('data:text/html,<body style="margin:0;background:transparent"></body>'); await w.webContents.executeJavaScript(`${art};document.body.innerHTML='<div style="width:512px;height:512px;border-radius:112px;background:%23100e17;display:grid;place-items:center">'.replace('%23','%23'.length?'#':'')+Art.logo(400)+'</div>';1`); await new Promise((r) => setTimeout(r, 500)); fs.writeFileSync(path.join(__dirname, 'icon.png'), (await w.webContents.capturePage()).resize({ width: 512, height: 512 }).toPNG()); app.quit(); });

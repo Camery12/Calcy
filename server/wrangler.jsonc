@@ -1,0 +1,8 @@
+{
+  "name": "calcy-online",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": true },
+  "d1_databases": [{ "binding": "DB", "database_name": "calcy-online", "database_id": "lokal" }],
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "calcy-online" }]
+}

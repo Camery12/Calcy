@@ -1,0 +1,73 @@
+const test = require('node:test'); const assert = require('node:assert');
+const fs = require('node:fs'); const path = require('node:path'); const os = require('node:os');
+const { execFileSync } = require('node:child_process');
+const { Mods } = require('../lib/mods.cjs'); const { parseVdf } = require('../lib/scan.cjs');
+const TAR = path.join(process.env.SystemRoot, 'System32', 'tar.exe');
+function setup(extra = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'calcy-t-')); const dir = path.join(root, 'game'); fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'original');
+  const game = { id: 'g', name: 'Test', dir, loaders: [], ...extra }; const st = { run: false };
+  const mods = new Mods({ home: path.join(root, 'home'), getGame: (id) => (id === 'g' ? game : null), isRunning: async () => st.run });
+  const pack = (name, files, meta) => { const d = path.join(root, name); for (const [f, c] of Object.entries(files)) { const p = path.join(d, 'files', f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, c); } fs.writeFileSync(path.join(d, 'calcy.json'), JSON.stringify({ title: name, games: ['g'], ...meta })); return d; };
+  return { root, dir, game, mods, pack, st, read: (f) => fs.readFileSync(path.join(dir, f), 'utf8') };
+}
+const cp = (t, m, f) => fs.readFileSync(path.join(t.mods.get(m.id).copy, f), 'utf8');
+test('Mod liegt nur in der Kopie, das Original bleibt gleich', async () => {
+  const t = setup(); fs.mkdirSync(path.join(t.dir, 'x')); fs.writeFileSync(path.join(t.dir, 'x/c.txt'), 'c'); fs.chmodSync(path.join(t.dir, 'x/c.txt'), 0o444);
+  const m = await t.mods.importPackage(t.pack('m', { 'A.txt': 'mod', 'neu/b.txt': 'x' }));
+  await t.mods.setEnabled(m.id, true); assert.equal(cp(t, m, 'a.txt'), 'mod'); assert.equal(cp(t, m, 'neu/b.txt'), 'x'); assert.equal(cp(t, m, 'x/c.txt'), 'c');
+  assert.equal(t.read('a.txt'), 'original'); assert.ok(!fs.existsSync(path.join(t.dir, 'neu')));
+  fs.writeFileSync(path.join(t.mods.get(m.id).copy, 'x/c.txt'), 'im spiel geändert'); assert.equal(t.read('x/c.txt'), 'c');
+  const dir = t.mods.get(m.id).copy; await t.mods.setEnabled(m.id, false); assert.ok(!fs.existsSync(dir)); assert.equal(t.read('a.txt'), 'original');
+});
+test('Kopie folgt Spiel-Update und neuer Mod-Version, eigene Stände bleiben', async () => {
+  const t = setup(); fs.writeFileSync(path.join(t.dir, 'weg.txt'), 'w'); fs.writeFileSync(path.join(t.dir, 'cfg.txt'), 'alt'); const m = await t.mods.importPackage(t.pack('m', { 'a.txt': 'mod', 'neu/b.txt': 'x' }, { uid: 'mix-1' })); await t.mods.setEnabled(m.id, true);
+  const d = t.mods.get(m.id).copy; fs.writeFileSync(path.join(d, 'stand.sav'), 'meins'); fs.writeFileSync(path.join(d, 'cfg.txt'), 'umgestellt'); fs.writeFileSync(path.join(d, 'neu/b.txt'), 'im spiel umgestellt');
+  await t.mods.setEnabled(m.id, true); assert.equal(cp(t, m, 'cfg.txt'), 'umgestellt'); assert.equal(cp(t, m, 'neu/b.txt'), 'im spiel umgestellt');
+  fs.rmSync(path.join(t.dir, 'weg.txt')); fs.writeFileSync(path.join(t.dir, 'c.txt'), 'update'); await new Promise((r) => setTimeout(r, 5));
+  await t.mods.importPackage(t.pack('m2', { 'c.txt': 'mod2' }, { uid: 'mix-1' })); await t.mods.setEnabled(m.id, true);
+  assert.equal(cp(t, m, 'a.txt'), 'original'); assert.equal(cp(t, m, 'c.txt'), 'mod2'); assert.equal(cp(t, m, 'stand.sav'), 'meins'); assert.ok(!fs.existsSync(path.join(d, 'neu'))); assert.ok(!fs.existsSync(path.join(d, 'weg.txt'))); assert.equal(t.read('c.txt'), 'update');
+});
+test('abgebrochenes Kopieren wird beim nächsten Mal fertig', async () => {
+  const t = setup(); fs.writeFileSync(path.join(t.dir, 'b.txt'), 'bb'); const m = await t.mods.importPackage(t.pack('m', { 'a.txt': 'mod' })); await t.mods.setEnabled(m.id, true);
+  const d = t.mods.get(m.id).copy, st = t.mods.state(m); fs.writeFileSync(st, JSON.stringify({ base: {}, mod: { 'a.txt': 1 }, version: null })); fs.rmSync(path.join(d, 'b.txt')); fs.writeFileSync(path.join(d, 'a.txt'), 'mo');
+  await t.mods.setEnabled(m.id, true); assert.equal(cp(t, m, 'a.txt'), 'mod'); assert.equal(cp(t, m, 'b.txt'), 'bb');
+});
+test('fremder Ordner wird weder benutzt noch gelöscht', async () => {
+  const t = setup(); const m = await t.mods.importPackage(t.pack('m', { 'a.txt': 'mod' })); const d = path.join(t.root, 'home/Spielkopien', m.id); fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(path.join(d, 'foto.txt'), 'f');
+  await assert.rejects(t.mods.setEnabled(m.id, true), /gehört nicht/); await assert.rejects(t.mods.remove(m.id), /gehört nicht/); assert.ok(fs.existsSync(path.join(d, 'foto.txt')));
+});
+test('Mod aus 0.4.0 im Original wird zurückgestellt', async () => {
+  const t = setup(); const m = await t.mods.importPackage(t.pack('m', { 'a.txt': 'mod', 'neu/b.txt': 'x' })); const h = (x) => require('node:crypto').createHash('sha256').update(x).digest('hex');
+  const b = path.join(t.root, 'home/Backups', m.id); fs.mkdirSync(b, { recursive: true }); fs.writeFileSync(path.join(b, 'a.txt'), 'original'); fs.writeFileSync(path.join(t.dir, 'a.txt'), 'mod'); fs.mkdirSync(path.join(t.dir, 'neu')); fs.writeFileSync(path.join(t.dir, 'neu/b.txt'), 'x');
+  Object.assign(t.mods.get(m.id), { enabled: true, root: t.dir, record: [{ rel: 'a.txt', had: true, hash: h('mod'), wrote: true }, { rel: 'neu/b.txt', had: false, hash: h('x'), wrote: true }] }); t.mods.save();
+  const again = new Mods({ home: path.join(t.root, 'home'), getGame: () => t.game, isRunning: async () => false }); assert.deepEqual(await again.recover(), ['m']); assert.equal(t.read('a.txt'), 'original'); assert.ok(!fs.existsSync(path.join(t.dir, 'neu')));
+});
+test('Anti-Cheat, Online-Spiele und laufende Kopie', async () => {
+  const t = setup({ antiCheat: 'X' }); const m = await t.mods.importPackage(t.pack('m', { 'a.txt': 'mod' }));
+  await assert.rejects(t.mods.setEnabled(m.id, true), { code: 'ANTICHEAT' });
+  t.st.run = true; await assert.rejects(t.mods.setEnabled(m.id, true, { acceptAntiCheat: true }), /Schließe/); t.st.run = false;
+  t.game.locked = true; await assert.rejects(t.mods.setEnabled(m.id, true, { acceptAntiCheat: true }), /Online-Spiel/); assert.equal(t.read('a.txt'), 'original');
+});
+test('Export und Import, fremdes Zip', async () => {
+  const t = setup(); const m = await t.mods.importPackage(t.pack('m', { 'ü/ä.txt': 'mod' })); const f = path.join(t.root, 'x.calcy'); await t.mods.exportPackage(m.id, f); await t.mods.remove(m.id);
+  const n = await t.mods.importPackage(f); assert.equal(n.id, m.id); await t.mods.setEnabled(n.id, true); assert.equal(cp(t, n, 'ü/ä.txt'), 'mod');
+  const z = path.join(t.root, 'fremd.zip'); fs.writeFileSync(path.join(t.root, 'c.txt'), 'c'); execFileSync(TAR, ['-a', '-cf', z, '-C', t.root, 'c.txt']);
+  await assert.rejects(t.mods.importPackage(z), { code: 'NEED_GAME' }); const o = await t.mods.importPackage(z, 'g'); await t.mods.setEnabled(o.id, true); assert.equal(cp(t, o, 'c.txt'), 'c');
+});
+test('Archiv mit ../ wird abgelehnt', async () => {
+  const t = setup(); fs.writeFileSync(path.join(t.root, 'evil.txt'), 'x'); fs.mkdirSync(path.join(t.root, 's')); const z = path.join(t.root, 'e.zip');
+  execFileSync(TAR, ['-a', '-P', '-cf', z, '../evil.txt'], { cwd: path.join(t.root, 's') }); await assert.rejects(t.mods.importPackage(z, 'g'), /unerlaubte Pfade/);
+});
+test('VDF', () => { assert.equal(parseVdf('"A" { "p" "C:\\\\x" "q" { "1" "2" } }').a.p, 'C:\\x'); });
+test('Update: nur neuere Version mit richtiger Prüfsumme', async () => {
+  const { check, download, newer } = require('../lib/update.cjs'); assert.ok(newer('v0.4.10', '0.4.9')); assert.ok(!newer('v0.4.1', '0.4.1')); assert.ok(!newer('x', '0.4.1'));
+  const body = Buffer.from('installer'), sha = require('node:crypto').createHash('sha256').update(body).digest('hex'); let tag = 'v9.0.0', url;
+  const s = require('node:http').createServer((q, r) => (q.url === '/latest' ? r.end(JSON.stringify({ tag_name: tag, body: 'neu', assets: [{ name: 'Calcy-Setup-9.0.0.exe', size: 9, digest: `sha256:${sha}`, browser_download_url: url || `${base}/a.exe` }] })) : r.end(body))); let base;
+  await new Promise((ok) => s.listen(0, '127.0.0.1', ok)); base = `http://127.0.0.1:${s.address().port}`; const dir = path.join(fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'calcy-u-')), 'x');
+  try {
+    const u = await check({ version: '0.4.1', base }); assert.equal(u.version, '9.0.0'); assert.equal(fs.readFileSync(await download(u, dir), 'utf8'), 'installer');
+    await assert.rejects(download({ ...u, sha: '0'.repeat(64) }, dir), /beschädigt/); assert.equal(fs.readdirSync(dir).length, 0);
+    url = 'https://example.com/a.exe'; assert.equal(await check({ version: '0.4.1', base }), null); tag = 'v0.4.1'; assert.equal(await check({ version: '0.4.1', base }), null);
+  } finally { s.close(); }
+});

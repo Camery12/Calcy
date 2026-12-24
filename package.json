@@ -1,0 +1,48 @@
+{
+  "name": "calcy",
+  "productName": "Calcy",
+  "version": "0.4.1",
+  "description": "Lokaler Launcher für Spiele-Mashups und Mods, gebaut mit Claude.",
+  "author": "Calcy",
+  "calcyServer": "",
+  "calcyRepo": "Camery12/Calcy",
+  "private": true,
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/core.test.cjs",
+    "dist": "electron-builder --win nsis --publish never"
+  },
+  "build": {
+    "appId": "local.calcy.launcher",
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "mcp.cjs",
+      "lib/**",
+      "ui/**",
+      "build/icon.png",
+      "build/icon-128.png"
+    ],
+    "fileAssociations": [
+      {
+        "ext": "calcy",
+        "name": "Calcy-Mod"
+      }
+    ],
+    "win": {
+      "icon": "build/icon.png",
+      "target": "nsis"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "Calcy-Setup-${version}.${ext}"
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  }
+}

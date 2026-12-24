@@ -1,0 +1,55 @@
+// MCP-Server über stdio: gibt Claude Zugriff auf Calcy.
+const http = require('node:http');
+const fs = require('node:fs');
+const readline = require('node:readline');
+const os = require('node:os');
+const path = require('node:path');
+const inChat = !!process.env.CALCY_CHAT_KEY;
+const str = (description) => ({ type: 'string', description });
+const tool = (name, description, properties = {}, required = [], readOnlyHint = false) => ({ name, description, inputSchema: { type: 'object', properties, required }, annotations: { readOnlyHint } });
+const tools = [
+  tool('calcy_status', 'Shows whether Calcy is running, which games are being played and which mods are switched on.', {}, [], true),
+  tool('list_games', 'Lists the games installed on this PC, found across all launchers, with id, engine, anti-cheat and folder.', { query: str('Part of a name (optional)') }, [], true),
+  tool('inspect_game', 'Details about one game: engine, exe, mod loaders, anti-cheat, top-level folder entries and installed mods.', { game_id: str('id from list_games') }, ['game_id'], true),
+  tool('list_mods', 'Lists the mods and mashups in the Calcy library.', {}, [], true),
+  tool('package_mod', 'Packs a finished build folder into the Calcy library. Pass mod_id to publish a new version of an existing mod. The game itself is not changed until the mod is played or switched on.', {
+    files_dir: str('Absolute path of the folder whose contents mirror the base game folder'), title: str('Short, original title'), description: str('One or two sentences for the player'), base_game: str('Game id the files are installed into (not needed for standalone)'),
+    games: { type: 'array', items: { type: 'string' }, description: 'All game ids that are part of the mashup' }, kind: { type: 'string', enum: ['files', 'standalone'] }, exe: str('For standalone: exe relative to files_dir'), cover: str('Optional absolute path to a self-made PNG or JPG cover, 16:9'), multiplayer: { type: 'boolean' }, mod_id: str('Existing mod to update') }, ['files_dir', 'title', 'description']),
+  tool('set_mod_enabled', 'Prepares the separate game copy of a mod (on) or deletes that copy (off). The original game is never changed. play does the preparing by itself.', { mod_id: str('id from list_mods'), enabled: { type: 'boolean' } }, ['mod_id', 'enabled']),
+  tool('look_at_game', 'Takes a picture of the running game window. Waits up to wait_seconds for the window first. Only for mashups started through Calcy.', { mod_id: str('The mashup that is running'), wait_seconds: { type: 'number', description: 'Up to 60' } }, ['mod_id'], true),
+  tool('game_input', 'Plays: presses keys, clicks and moves the mouse in the running mashup. Brings its window to the front. Stops at once when the person switches to another window. Look at the game before and after.', { mod_id: str('The mashup that is running'), steps: { type: 'array', maxItems: 40, description: 'In order. {keys:["w","shift"],ms:800} holds keys together, {click:[x,y],button:"left",ms:80} clicks at a fraction 0 to 1 of the picture, {look:[dx,dy]} moves the mouse relatively, {ms:500} waits. 30 seconds at most.', items: { type: 'object', properties: { keys: { type: 'array', items: { type: 'string' } }, click: { type: 'array', items: { type: 'number' } }, button: { type: 'string', enum: ['left', 'right'] }, look: { type: 'array', items: { type: 'number' } }, ms: { type: 'number' } } } } }, ['mod_id', 'steps']),
+  tool('game_log', 'Newest log lines of a mashup (BepInEx, MelonLoader, UE4SS, Unity, Unreal, own logs) and whether it is still running.', { mod_id: str('id from list_mods') }, ['mod_id'], true),
+  tool('play', 'Starts a mashup in its own copy of the game, or a game without mods. Only one of the two ids. Returns when the game is running or has failed to start.', { mod_id: str('Mod to play'), game_id: str('Game to start unmodded') }),
+  tool('stop_game', 'Closes a game that was started through Calcy.', { game_id: str('Game id') }, ['game_id']),
+  ...(inChat ? [tool('ask_person', 'Asks the person one question in the Calcy chat and waits for the answer. Only for decisions you cannot make yourself: the answer changes what you build, and a wrong guess would waste a lot of work. Never for details, confirmations or progress reports.', { question: str('One short question in the language of the person'), options: { type: 'array', items: { type: 'string' }, minItems: 2, maxItems: 4, description: 'Short answers to click, your recommendation first. The person can also type an own answer.' } }, ['question', 'options'], true), tool('ask_permission', 'Internal: asks the person for permission.', { tool_name: { type: 'string' }, input: { type: 'object' }, tool_use_id: { type: 'string' } }, ['tool_name', 'input'])] : []),
+];
+function call(method, args) {
+  let info;
+  try { info = JSON.parse(fs.readFileSync(process.env.CALCY_BRIDGE || path.join(os.homedir(), 'Calcy', 'data', 'bridge.json'), 'utf8')); } catch { return Promise.reject(new Error('Calcy is not running. Ask the person to open Calcy and try again.')); }
+  const body = JSON.stringify({ method, args });
+  return new Promise((ok, no) => {
+    const req = http.request({ host: '127.0.0.1', port: info.port, method: 'POST', headers: { authorization: `Bearer ${process.env.CALCY_CHAT_KEY || info.key}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, (res) => {
+      let t = ''; res.setEncoding('utf8'); res.on('data', (d) => (t += d)); res.on('end', () => { try { const r = JSON.parse(t); r.error ? no(new Error(r.error)) : ok(r.result); } catch (e) { no(e); } });
+    });
+    req.on('error', () => no(new Error('Calcy is not running. Ask the person to open Calcy and try again.'))); req.end(body);
+  });
+}
+// Name und Logo, wie Claude sie anzeigen soll.
+const icons = () => { for (const f of ['build/icon-128.png', '../icon.png']) try { return [{ src: `data:image/png;base64,${fs.readFileSync(path.join(__dirname, f)).toString('base64')}`, mimeType: 'image/png', sizes: [f.startsWith('build') ? '128x128' : '512x512'] }]; } catch {} };
+const send = (m) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...m })}\n`);
+readline.createInterface({ input: process.stdin }).on('line', async (line) => {
+  let m; try { m = JSON.parse(line); } catch { return; }
+  if (m.id === undefined) return;
+  if (m.method === 'initialize') return send({ id: m.id, result: { protocolVersion: m.params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'calcy', title: 'Calcy', version: '0.4.1', description: 'Game mashups and mods with Calcy', websiteUrl: 'https://github.com/Camery12/Calcy', icons: icons() }, instructions: 'Calcy is a local launcher for game mashups and mods. Never write into a game folder yourself: build into a project folder, call package_mod, then play. Never touch online games with anti-cheat.' } });
+  if (m.method === 'ping') return send({ id: m.id, result: {} });
+  if (m.method === 'tools/list') return send({ id: m.id, result: { tools } });
+  if (m.method === 'tools/call') {
+    try {
+      if (!tools.some((t) => t.name === m.params.name)) throw new Error('Unknown tool');
+      const r = await call(m.params.name, m.params.arguments);
+      send({ id: m.id, result: { content: [...(r?.image ? [{ type: 'image', data: r.image, mimeType: 'image/jpeg' }] : []), { type: 'text', text: r?.image ? r.note : typeof r === 'string' ? r : JSON.stringify(r) }] } });
+    } catch (e) { send({ id: m.id, result: { isError: true, content: [{ type: 'text', text: e.message }] } }); }
+    return;
+  }
+  send({ id: m.id, error: { code: -32601, message: 'Method not found' } });
+});
