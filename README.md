@@ -13,6 +13,8 @@ Calcy findet die Spiele auf deinem PC und baut mit Claude Mashups und Mods darau
 - Jeder Mix läuft in einer eigenen Kopie des Spiels. Dein Original bleibt unverändert.
 - Bei einem Passthrough laufen zwei Spiele gleichzeitig und sind verbunden. VR-Spiele sollen in VR bleiben.
 - Auch bei vollem Zugriff sperrt Calcy Befehle, die deine Originalspiele oder Spielstände ändern würden. Das fängt Versehen ab, ein vollständiger Schutz ist es nicht.
+- Claude bleibt dran: Ist die neueste Version nicht getestet oder im Plan noch etwas offen, schickt Calcy ihn weiter, höchstens sechsmal. Das kannst du ausschalten.
+- Für zwei Spiele gleichzeitig gibt es einen fertigen Verbindungsbaustein. Claude kann damit messen, ob die Spiele miteinander reden, und VR-Hände ohne Headset bewegen.
 - War Claude beim Schließen mitten in der Arbeit, macht er danach von selbst weiter. Das kannst du ausschalten.
 - Beim Testen siehst du im Overlay den Chat und die Restzeit und kannst Claude Dinge erlauben oder ablehnen.
 - Fertige Mashups kannst du als Datei teilen.

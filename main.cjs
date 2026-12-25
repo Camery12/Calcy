@@ -8,7 +8,7 @@ const { pathToFileURL } = require('node:url');
 const { readJson, writeJson } = require('./lib/store.cjs');
 const { scanGames, fingerprint, slug } = require('./lib/scan.cjs');
 const { Mods, walk } = require('./lib/mods.cjs');
-const { Player, running, processes } = require('./lib/play.cjs');
+const { Player, running, processes } = require('./lib/play.cjs'); const { Verbindung } = require('./lib/verbindung.cjs');
 const fenster = require('./lib/fenster.cjs');
 const { MODEL, EFFORT, Chats, findClaude, claude } = require('./lib/chats.cjs');
 const { GameArt, exeIcon } = require('./lib/art.cjs');
@@ -28,7 +28,7 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'calcy', privileges: { standard:
 if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
 fs.mkdirSync(DATA, { recursive: true });
 
-const settings = { projectsDir: path.join(HOME, 'Projekte'), notifications: true, closeToTray: true, hotkey: true, autostart: false, shopArt: true, updates: true, testOverlay: true, model: 'default', mode: 'default', effort: '', short: true, resume: true, welcomed: false, ...readJson(path.join(DATA, 'settings.json'), {}) };
+const settings = { projectsDir: path.join(HOME, 'Projekte'), notifications: true, closeToTray: true, hotkey: true, autostart: false, shopArt: true, updates: true, testOverlay: true, model: 'default', mode: 'default', effort: '', short: true, resume: true, stay: true, welcomed: false, ...readJson(path.join(DATA, 'settings.json'), {}) };
 const library = { games: [], manual: [], hidden: [], likes: [], plays: {}, accepted: [], ...readJson(path.join(DATA, 'games.json'), {}) };
 const saveLibrary = () => writeJson(path.join(DATA, 'games.json'), library);
 let win, overlay, tray, bridge, scanning = false, quitting = false;
@@ -54,6 +54,7 @@ const openUri = async (uri) => {
   await shell.openExternal(uri);
 };
 const player = new Player({ openUri, onChange: () => { emit('sessions', player.list()); sendMods(); } });
+const verbindung = new Verbindung(path.join(DATA, 'link'));
 const chats = new Chats({
   home: HOME, getGame, getFar: (id) => far.get(id), settings: () => settings, emit,
   getMod: (id) => { const m = mods.items.find((x) => x.id === id); return m && { ...m, path: path.join(mods.dir, id) }; },
@@ -109,13 +110,14 @@ async function playGame(gameId, modId = null, { acceptAntiCheat = false } = {}) 
   if (game.processHint === 'minecraft') throw new Error(`Die Kopie liegt bereit: ${live[0].dir}. Minecraft startet nur über seinen eigenen Launcher. Trag den Ordner dort bei deiner Installation als Spielverzeichnis ein.`);
   // Darüber finden die Mods beider Spiele zueinander und zu den Originaldateien, auf jedem PC neu.
   const link = { CALCY_LINK: `calcy-${crypto.randomBytes(12).toString('hex')}`, CALCY_GAMES: JSON.stringify(Object.fromEntries(live.map((p) => [p.game, { name: p.info.name, dir: p.info.dir, copy: p.dir, role: p.guest ? 'guest' : 'host' }]))) };
+  const ports = verbindung.prepare(modId, live.map((p) => p.game));
   failed.delete(modId);
   const closeGuests = () => { for (const s of [...player.sessions.values()]) if (s.modId === modId && s.guest) player.stop(s.gameId).catch(() => {}); };
   const say = (text) => { failed.set(modId, [failed.get(modId), text].filter(Boolean).join(' ')); emit('toast', { text, bad: true }); };
   try {
     for (const p of [...live.filter((x) => x.guest), live[0]]) {
       if (p.info.processHint === 'minecraft') { emit('toast', { text: `Starte Minecraft jetzt selbst mit diesem Spielverzeichnis: ${p.dir}` }); continue; }
-      const env = { ...link, ...await steamEnv(p.info, path.join(p.dir, p.rel)) };
+      const env = { ...link, ...ports[live.indexOf(p)], ...await steamEnv(p.info, path.join(p.dir, p.rel)) };
       await player.start({ game: { ...p.info, dir: p.dir }, orig: p.info, modId, guest: !!p.guest, title: p.guest ? `${mod.title}: ${p.info.name}` : mod.title, exe: path.join(p.dir, p.rel), env, onEnd: async (sec) => { if (p.guest) return; endTest(modId); closeGuests(); await onEnd(sec); },
         onFail: (why) => say(why === 'original' ? `${p.info.name} hat sich selbst neu gestartet, und zwar das Original ohne Mod. Dieses Spiel lässt sich nicht aus einer Kopie spielen.` : `${p.guest ? p.info.name : mod.title} ist nicht gestartet.`) });
     }
@@ -208,6 +210,22 @@ async function firstLook(modId, res) {
   let v = null; for (let i = 0; i < 5; i++) { try { v = await lookAt(modId, {}); if (!v.plain) break; } catch {} if (!tests.has(modId)) break; await sleep(2000); }
   return v?.images ? { image: v.image, images: v.images, note: JSON.stringify({ ...res, picture: v.note }) } : res;
 }
+// Reden die Spiele des laufenden Mixes miteinander?
+async function linkOf(modId, seconds) {
+  const parts = mods.parts(mods.get(modId)), games = [...parts.filter((p) => !p.guest), ...parts.filter((p) => p.guest)].map((p) => p.game);
+  if (games.length < 2) throw new Error('This mashup has only one game, so there is nothing to connect. Add the other game with guests in package_mod.');
+  if (!games.some((g) => player.sessions.get(g)?.modId === modId)) throw new Error(failed.get(modId) || 'This mashup is not running. Call play first.');
+  return verbindung.check(modId, games, Math.min(10, Math.max(1, Number(seconds) || 2)) * 1000);
+}
+async function linkMove(a) {
+  const id = String(a.mod_id), parts = mods.parts(mods.get(id)), names = (Array.isArray(a.moves) ? a.moves : []).map((m) => m?.name);
+  // Ohne Angabe das Spiel, das diesen Wert wirklich sendet, sonst der Gast.
+  const from = a.game_id || a.moves?.[0]?.game_id || parts.find((p) => names.some((n) => n in (verbindung.read(id, p.game)?.sent || {})))?.game || parts.find((p) => p.guest)?.game;
+  const { p } = partOf(id, from); if (!sessionOf(id, p)) throw new Error('This mashup is not running. Call play first.');
+  const ms = verbindung.simulate(id, p.game, a.moves), check = linkOf(id, Math.max(1, ms / 1000));
+  let v = null, why = ''; try { v = await lookAt(id, { game_id: parts.some((x) => x.guest && x.game === a.watch_game_id) ? a.watch_game_id : undefined, count: 5, every_ms: Math.max(200, Math.round((ms + 300) / 5)) }); } catch (e) { why = e.message; }
+  const link = await check; return v ? { image: v.image, images: v.images, note: JSON.stringify({ movedIn: p.game, picture: v.note, link }), link } : { movedIn: p.game, note: `No picture: ${why}`, link };
+}
 async function gameLog(modId, gameId) {
   const { p, dir } = partOf(modId, gameId); if (!dir || !fs.existsSync(dir)) throw new Error('This mashup has not been started yet.');
   const cand = ['BepInEx/LogOutput.log', 'MelonLoader/Latest.log', 'logs/latest.log', 'output_log.txt'].map((f) => path.join(dir, f));
@@ -229,6 +247,11 @@ function loaderOf(dir) {
 }
 async function fromClaude(method, a, chatId) {
   const brief = (g) => ({ id: g.id, name: g.name, launcher: g.launcher, engine: g.engine, vrFiles: !!g.vr, antiCheat: g.antiCheat, onlineOnly: g.locked, loaders: g.loaders, dir: g.dir });
+  // Ohne Angabe ist der laufende Mix dieses Chats gemeint.
+  if (['look_at_game', 'game_input', 'game_log', 'link_check', 'link_simulate', 'test_time', 'stop_game'].includes(method) && !a.mod_id && !(method === 'stop_game' && a.game_id)) {
+    const on = [...new Set([...player.sessions.values()].map((s) => s.modId).filter(Boolean))], own = chatId && chats.get(chatId).modId, id = on.includes(own) ? own : on.length === 1 ? on[0] : own;
+    if (!id) throw new Error('mod_id is missing. Call list_mods to find it.'); a = { ...a, mod_id: id };
+  }
   switch (method) {
     case 'calcy_status': return { running: player.list(), enabled: mods.items.filter((m) => m.enabled).map((m) => ({ id: m.id, title: m.title, game: m.game })), projects: settings.projectsDir };
     case 'list_games': return library.games.filter((g) => !a.query || g.name.toLowerCase().includes(String(a.query).toLowerCase())).map(brief);
@@ -268,12 +291,14 @@ async function fromClaude(method, a, chatId) {
       } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
     }
     case 'set_mod_enabled': return { ok: true, notes: await checked(a.mod_id, !!a.enabled) };
-    case 'play': if (!!a.mod_id === !!a.game_id) throw new Error('Pass exactly one of mod_id or game_id'); await playGame(a.mod_id ? mods.get(a.mod_id).game : a.game_id, a.mod_id || null); if (a.mod_id && [...player.sessions.values()].some((x) => x.modId === a.mod_id)) setTest(a.mod_id, chatId, minutes(a.test_minutes, 5)); if (!a.mod_id) return { started: true }; for (let i = 0; i < 45; i++) { const s = [...player.sessions.values()].find((x) => x.modId === a.mod_id && !x.guest); if (!s) throw new Error(failed.get(a.mod_id) || 'The game closed right after starting. Read game_log.'); const wait = [...player.sessions.values()].some((x) => x.modId === a.mod_id && !x.seen); if (!wait) { const gs = mods.get(a.mod_id).guests || [], off = gs.filter((g) => !player.sessions.get(g.game)?.seen).map((g) => g.game); return firstLook(a.mod_id, { running: true, ...(gs.length ? { guestsRunning: gs.map((g) => g.game).filter((g) => !off.includes(g)), guestsNotRunning: off } : {}), next: 'Look closely at the picture, then game_log. look_at_game with count shows movement. For a guest game pass its game_id too.' }); } await sleep(2000); } return { running: false, note: 'Still starting. Try look_at_game.' };
+    case 'play': if (!!a.mod_id === !!a.game_id) throw new Error('Pass exactly one of mod_id or game_id'); await playGame(a.mod_id ? mods.get(a.mod_id).game : a.game_id, a.mod_id || null); if (a.mod_id && [...player.sessions.values()].some((x) => x.modId === a.mod_id)) setTest(a.mod_id, chatId, minutes(a.test_minutes, 5)); if (!a.mod_id) return { started: true }; for (let i = 0; i < 45; i++) { const s = [...player.sessions.values()].find((x) => x.modId === a.mod_id && !x.guest); if (!s) throw new Error(failed.get(a.mod_id) || 'The game closed right after starting. Read game_log.'); const wait = [...player.sessions.values()].some((x) => x.modId === a.mod_id && !x.seen); if (!wait) { const gs = mods.get(a.mod_id).guests || [], off = gs.filter((g) => !player.sessions.get(g.game)?.seen).map((g) => g.game); const link = gs.length ? await linkOf(a.mod_id).catch(() => undefined) : undefined, seen = await firstLook(a.mod_id, { running: true, link: link && { connected: link.connected, problems: link.problems, ...(link.connected ? {} : { hint: 'Still loading? Call link_check again in a moment.' }) }, ...(gs.length ? { guestsRunning: gs.map((g) => g.game).filter((g) => !off.includes(g)), guestsNotRunning: off } : {}), next: 'Look closely at the picture, then game_log. look_at_game with count shows movement. For a guest game pass its game_id too.' }); return { ...seen, link }; } await sleep(2000); } return { running: false, note: 'Still starting. Try look_at_game.' };
     case 'look_at_game': { const { plain, ...r } = await lookAt(String(a.mod_id), a); return r; }
     case 'test_time': if (!tests.has(a.mod_id)) throw new Error('No test is running for this mashup.'); setTest(a.mod_id, null, minutes(a.minutes, 5)); return { minutesLeft: minutes(a.minutes, 5) };
     case 'game_input': { for (let i = 0; i < 20 && overlay?.isFocused(); i++) await sleep(1000); if (overlay?.isFocused()) throw new Error('The person is writing in the overlay. Wait for the message, then go on.'); const list = fenster.steps(a.steps), w = await modWindow(String(a.mod_id), list, a.game_id); if (!w.hwnd) throw new Error('The game has no window yet.'); if (w.ok) { if (a.picture === false) return { done: true }; await sleep(300); try { const v = await lookAt(String(a.mod_id), { game_id: a.game_id }); return { image: v.image, images: v.images, note: `Done. ${v.note}` }; } catch { return { done: true, note: 'No picture afterwards. Call look_at_game.' }; } } throw new Error({ SWITCHED: 'The person switched to another window, so the input stopped. Do not fight for the focus.', NOFOCUS: 'The game window could not be brought to the front. The person is probably busy with something else.' }[w.error] || w.error || 'Input failed'); }
+    case 'link_check': { const link = await linkOf(String(a.mod_id), a.seconds); return { ...link, link }; }
+    case 'link_simulate': return linkMove(a);
     case 'game_log': return gameLog(String(a.mod_id), a.game_id);
-    case 'stop_game': { const s = player.sessions.get(a.game_id) || [...player.sessions.values()].find((x) => x.modId === a.game_id && !x.guest) || [...player.sessions.values()].find((x) => x.modId === a.game_id); if (!s) throw new Error('This game was not started through Calcy'); const open = () => player.sessions.get(s.gameId) === s || (!s.guest && s.modId && [...player.sessions.values()].some((x) => x.modId === s.modId)); await player.stop(s.gameId); for (let i = 0; i < 25 && open(); i++) await sleep(1000); if (open()) throw new Error('The game is still closing. Try again in a moment.'); } return { stopped: true };
+    case 'stop_game': { a = { ...a, game_id: a.game_id || a.mod_id }; if (tests.size === 0 && a.game_id && ![...player.sessions.values()].some((x) => x.gameId === a.game_id || x.modId === a.game_id) && mods.items.some((m) => m.id === a.game_id || (chatId && chats.get(chatId).modId === m.id && m.guests?.some((g) => g.game === a.game_id)))) return { stopped: true, note: 'It was already closed.' }; const s = player.sessions.get(a.game_id) || [...player.sessions.values()].find((x) => x.modId === a.game_id && !x.guest) || [...player.sessions.values()].find((x) => x.modId === a.game_id); if (!s) throw new Error('This game was not started through Calcy'); const open = () => player.sessions.get(s.gameId) === s || (!s.guest && s.modId && [...player.sessions.values()].some((x) => x.modId === s.modId)); await player.stop(s.gameId); for (let i = 0; i < 25 && open(); i++) await sleep(1000); if (open()) throw new Error('The game is still closing. Try again in a moment.'); } return { stopped: true };
     case 'ask_person': if (!chatId) throw new Error('Only inside a Calcy chat'); return chats.question(chatId, a.question, a.options);
     case 'ask_permission': if (!chatId) throw new Error('Only inside a Calcy chat'); return chats.ask(chatId, String(a.tool_name), a.input);
     default: throw new Error('Unknown method');
@@ -376,7 +401,7 @@ const api = {
     return api.agent();
   },
   set: (key, value) => {
-    const kinds = { notifications: 'boolean', closeToTray: 'boolean', hotkey: 'boolean', autostart: 'boolean', shopArt: 'boolean', updates: 'boolean', testOverlay: 'boolean', welcomed: 'boolean', short: 'boolean', resume: 'boolean', model: MODEL, effort: ['', ...EFFORT], mode: ['default', 'acceptEdits', 'auto'] }, k = kinds[key];
+    const kinds = { notifications: 'boolean', closeToTray: 'boolean', hotkey: 'boolean', autostart: 'boolean', shopArt: 'boolean', updates: 'boolean', testOverlay: 'boolean', welcomed: 'boolean', short: 'boolean', resume: 'boolean', stay: 'boolean', model: MODEL, effort: ['', ...EFFORT], mode: ['default', 'acceptEdits', 'auto'] }, k = kinds[key];
     if (!k || (Array.isArray(k) ? !k.includes(value) : k instanceof RegExp ? !k.test(value) : typeof value !== k)) throw new Error('Ungültige Einstellung.');
     settings[key] = value; writeJson(path.join(DATA, 'settings.json'), settings);
     if (key === 'autostart') app.setLoginItemSettings({ openAtLogin: value, args: ['--versteckt'] }); if (key === 'hotkey') hotkey(); emit('settings', settings);
@@ -431,7 +456,7 @@ app.whenReady().then(async () => {
   session.defaultSession.setDisplayMediaRequestHandler(async (_r, ok) => { const s = await desktopCapturer.getSources({ types: ['screen'] }); ok(s[0] ? { video: s[0], audio: 'loopback' } : {}); });
   Menu.setApplicationMenu(null); fs.rmSync(PASTE, { recursive: true, force: true });
   if (app.isPackaged && !process.env.CALCY_HOME) app.setAsDefaultProtocolClient('calcy');
-  bridge = await startBridge(fromClaude, (id, e) => chats.hook(id, e)); writeJson(path.join(DATA, 'bridge.json'), { port: bridge.port, key: bridge.key });
+  bridge = await startBridge(async (method, a, chatId) => { try { const r = await fromClaude(method, a, chatId); if (chatId) chats.did(chatId, method, a, r); return r; } catch (e) { if (chatId) chats.did(chatId, method, a, null, e); throw e; } }, (id, e) => chats.hook(id, e)); writeJson(path.join(DATA, 'bridge.json'), { port: bridge.port, key: bridge.key });
   createWindow(process.argv.includes('--versteckt')); hotkey();
   tray = new Tray(nativeImage.createFromPath(ICON).resize({ width: 16, height: 16 })); tray.setToolTip('Calcy');
   tray.setContextMenu(Menu.buildFromTemplate([{ label: 'Calcy öffnen', click: showWindow }, { label: 'Overlay (Alt+C)', click: () => showOverlay() }, { type: 'separator' }, { label: 'Beenden', click: () => app.quit() }])); tray.on('click', showWindow);

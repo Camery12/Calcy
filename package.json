@@ -1,7 +1,7 @@
 {
   "name": "calcy",
   "productName": "Calcy",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Lokaler Launcher für Spiele-Mashups und Mods, gebaut mit Claude.",
   "author": "Calcy",
   "calcyServer": "",

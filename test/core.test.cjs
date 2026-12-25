@@ -108,3 +108,31 @@ test('Schutz: Originale, Spielstände und Kopien bleiben zu, Lesen und das Proje
     ['PowerShell', `Copy-Item "${G}\\Data\\*" -Destination lib -Recurse -Force`], ['PowerShell', `robocopy "${G}" lib /E`], ['PowerShell', `Get-ChildItem "${G}" -Recurse | Select-Object Name | Out-File liste.txt`], ['PowerShell', 'reg query HKCU\\Software\\X'], ['PowerShell', `Expand-Archive "${G}\\a.zip" -DestinationPath lib`], ['Write', path.join(P, 'dist', 'a.txt')], ['Read', path.join(G, 'a.txt')]];
   for (const [t, x] of no) assert.ok(run(t, x), `sollte gesperrt sein: ${x}`); for (const [t, x] of yes) assert.equal(run(t, x), null, `sollte erlaubt sein: ${x}`);
 });
+test('Verbindung: zwei echte Programme, künstliche Hand, hängendes Spiel', async () => {
+  const { Verbindung } = require('../lib/verbindung.cjs'), { spawn } = require('node:child_process'); const root = fs.mkdtempSync(path.join(os.tmpdir(), 'calcy-l-'));
+  const csc = path.join(process.env.SystemRoot, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'), src = path.join(root, 'p.cs'), exe = path.join(root, 'p.exe');
+  // Das eine Spiel sendet seine Hand, das andere liest sie, schickt einen Treffer zurück und meldet, was es sieht.
+  fs.writeFileSync(src, `using System;using System.IO;class P{static void Main(string[] a){var l=CalcyLink.Open();var b=new float[7];int v=0;string e;long age;int hits=0;float min=9,max=-9;int bad=0;var big=new byte[300000];for(int n=1;;n++){l.Tick();
+    if(l.Index==1){if(a[0]!="stumm")l.Set("hand.r",n%7,n%7,n%7);for(int i=0;i<big.Length;i+=4096)big[i]=(byte)n;l.PutBlob("karte",big,big.Length,400000);while(l.Read(0,out e))hits++;l.Say("treffer",hits);if(a[0]=="haengt"&&n>60)System.Threading.Thread.Sleep(60000);}
+    else{int c=l.Get(1,"hand.r",b,out age);if(c==3){if(b[0]!=b[1]||b[1]!=b[2])bad++;min=Math.Min(min,b[0]);max=Math.Max(max,b[0]);if(b[0]>50)l.Send("Treffer \\u00e4 "+n);}var d=l.GetBlob(1,"karte",ref v);if(d!=null)for(int i=0;i<d.Length;i+=4096)if(d[i]!=d[0])bad++;l.Say("max",max);l.Say("kaputt",bad);l.Say("lebt",l.Alive(1));}System.Threading.Thread.Sleep(5);}}}`);
+  execFileSync(csc, ['-nologo', `-out:${exe}`, src, path.join(__dirname, '../lib/vorlagen/CalcyLink.cs')]);
+  const v = new Verbindung(path.join(root, 'link')), wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const go = async (how, fn) => { const link = `calcy-test-${process.pid}-${how}`, ps = v.prepare('mix', ['a', 'b']).map((env) => spawn(exe, [how], { env: { ...process.env, ...env, CALCY_LINK: link }, windowsHide: true })); try { await wait(1200); return await fn(); } finally { ps.forEach((p) => p.kill()); await wait(200); } };
+  await go('gut', async () => {
+    const r = await v.check('mix', ['a', 'b'], 700); assert.deepEqual(r.problems, []); assert.ok(r.connected); assert.equal(r.games.a.say.lebt, 'True'); assert.equal(r.games.a.say.max, '6'); assert.ok(r.flow[0].updates > 10);
+    assert.equal(v.simulate('mix', 'b', [{ name: 'hand.r', ms: 600, points: [[60, 60, 60], [99, 99, 99]] }]), 600); await wait(1300); const s = await v.check('mix', ['a', 'b'], 500);
+    assert.ok(+s.games.a.say.max >= 90, s.games.a.say.max); assert.ok(+s.games.b.say.treffer > 5); assert.equal(s.games.a.say.kaputt, '0'); assert.deepEqual(s.games.b.simulated, []);
+    for (const bad of [[], [{ name: 'a b', points: [[1]] }], [{ name: 'x', points: [[1], [1, 2]] }], [{ name: 'x', points: [['1;rm']] }]]) assert.throws(() => v.simulate('mix', 'b', bad));
+  });
+  await go('haengt', async () => { await wait(2800); const r = await v.check('mix', ['a', 'b'], 500); assert.ok(!r.connected); assert.match(r.problems[0], /^b: stands still/); });
+  v.prepare('mix', ['a', 'b']); const r = await v.check('mix', ['a', 'b'], 100); assert.equal(r.problems.length, 2); assert.throws(() => v.simulate('mix', 'b', [{ name: 'x', points: [[1]] }]));
+});
+test('Dranbleiben: schickt weiter, bis getestet ist, aber nicht endlos', () => {
+  const { decide, plan } = require('../lib/dran.cjs'), I = (state) => [{ state, text: 'Faust' }]; const d = (w, i = []) => decide(w, i);
+  assert.equal(d({}, I('offen')), null); assert.match(d({ edit: true }, I('gebaut')).reason, /Faust \(gebaut\)/); assert.match(d({ pack: 1 }).reason, /noch nicht gestartet/); assert.match(d({ pack: 1, play: 2 }).reason, /kein Bild/);
+  assert.equal(d({ pack: 1, play: 2, look: 3 }, I('gesehen')), null); assert.match(d({ pack: 1, play: 2, look: 3, link: false, why: 'b: no report' }).reason, /b: no report/); assert.match(d({ pack: 4, play: 2, look: 3 }).reason, /noch nicht gestartet/);
+  assert.equal(d({ pack: 1, denied: true }), null); assert.equal(d({ pack: 1, play: 2, look: 3, link: false }, I('braucht dich')), null);
+  const w = { pack: 1 }; assert.ok(d(w).reason); assert.ok(d(w).reason); assert.ok(d(w).stop); const x = {}; for (let n = 1; n <= 6; n++) { x.pack = n; assert.ok(d(x).reason); } x.pack = 7; assert.ok(d(x).stop);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'calcy-d-')); fs.writeFileSync(path.join(dir, 'PLAN.md'), '# Plan\r\n- [offen] A\r\n* [Gesehen] B\r\n1. [braucht dich] C\r\n- [x] D\r\n'); assert.deepEqual(plan(dir).map((i) => i.state + i.text), ['offenA', 'gesehenB', 'braucht dichC']); assert.deepEqual(plan(root0), []);
+});
+const root0 = path.join(os.tmpdir(), 'gibt-es-nicht');
