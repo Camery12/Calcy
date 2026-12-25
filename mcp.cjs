@@ -42,7 +42,7 @@ const send = (m) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...
 readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   let m; try { m = JSON.parse(line); } catch { return; }
   if (m.id === undefined) return;
-  if (m.method === 'initialize') return send({ id: m.id, result: { protocolVersion: m.params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'calcy', title: 'Calcy', version: '0.6.0', description: 'Game mashups and mods with Calcy', websiteUrl: 'https://github.com/Camery12/Calcy', icons: icons() }, instructions: 'Calcy is a local launcher for game mashups and mods. Never write into a game folder yourself: build into a project folder, call package_mod, then play. Never touch online games with anti-cheat.' } });
+  if (m.method === 'initialize') return send({ id: m.id, result: { protocolVersion: m.params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'calcy', title: 'Calcy', version: '0.7.0', description: 'Game mashups and mods with Calcy', websiteUrl: 'https://github.com/Camery12/Calcy', icons: icons() }, instructions: 'Calcy is a local launcher for game mashups and mods. Never write into a game folder yourself: build into a project folder, call package_mod, then play. Never touch online games with anti-cheat.' } });
   if (m.method === 'ping') return send({ id: m.id, result: {} });
   if (m.method === 'tools/list') return send({ id: m.id, result: { tools } });
   if (m.method === 'tools/call') {

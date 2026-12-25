@@ -28,7 +28,7 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'calcy', privileges: { standard:
 if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
 fs.mkdirSync(DATA, { recursive: true });
 
-const settings = { projectsDir: path.join(HOME, 'Projekte'), notifications: true, closeToTray: true, hotkey: true, autostart: false, shopArt: true, updates: true, testOverlay: true, model: 'default', mode: 'default', effort: '', short: true, welcomed: false, ...readJson(path.join(DATA, 'settings.json'), {}) };
+const settings = { projectsDir: path.join(HOME, 'Projekte'), notifications: true, closeToTray: true, hotkey: true, autostart: false, shopArt: true, updates: true, testOverlay: true, model: 'default', mode: 'default', effort: '', short: true, resume: true, welcomed: false, ...readJson(path.join(DATA, 'settings.json'), {}) };
 const library = { games: [], manual: [], hidden: [], likes: [], plays: {}, accepted: [], ...readJson(path.join(DATA, 'games.json'), {}) };
 const saveLibrary = () => writeJson(path.join(DATA, 'games.json'), library);
 let win, overlay, tray, bridge, scanning = false, quitting = false;
@@ -59,6 +59,8 @@ const chats = new Chats({
   getMod: (id) => { const m = mods.items.find((x) => x.id === id); return m && { ...m, path: path.join(mods.dir, id) }; },
   mcpConfig: (chatId) => { const f = path.join(DATA, 'mcp', `${chatId}.json`); writeJson(f, { mcpServers: { calcy: { command: process.execPath, args: [path.join(__dirname, 'mcp.cjs')], env: { ELECTRON_RUN_AS_NODE: '1', CALCY_BRIDGE: path.join(DATA, 'bridge.json'), CALCY_CHAT_KEY: bridge.chatKey(chatId) } } } }); return f; },
   copyDirs: () => [...new Set(mods.items.flatMap((m) => mods.parts(m)).filter((p) => p.at.copy).map((p) => path.dirname(p.at.copy)))],
+  hooks: (chatId) => ({ url: `http://127.0.0.1:${bridge.port}/hook`, key: bridge.keyOf(chatId) }),
+  guarded: () => library.games.map((g) => g.dir),
   onLimit: (info) => { limit = { items: usage.fromEvent(info, limit?.items), at: Date.now() }; emit('limit', limit); },
   onDone: (c) => { loadLimit(); fs.rmSync(path.join(DATA, 'mcp', `${c.id}.json`), { force: true }); notify(c.status === 'done' ? 'Claude ist fertig' : 'Claude braucht dich', c.title, c.id); },
 });
@@ -374,7 +376,7 @@ const api = {
     return api.agent();
   },
   set: (key, value) => {
-    const kinds = { notifications: 'boolean', closeToTray: 'boolean', hotkey: 'boolean', autostart: 'boolean', shopArt: 'boolean', updates: 'boolean', testOverlay: 'boolean', welcomed: 'boolean', short: 'boolean', model: MODEL, effort: ['', ...EFFORT], mode: ['default', 'acceptEdits', 'auto'] }, k = kinds[key];
+    const kinds = { notifications: 'boolean', closeToTray: 'boolean', hotkey: 'boolean', autostart: 'boolean', shopArt: 'boolean', updates: 'boolean', testOverlay: 'boolean', welcomed: 'boolean', short: 'boolean', resume: 'boolean', model: MODEL, effort: ['', ...EFFORT], mode: ['default', 'acceptEdits', 'auto'] }, k = kinds[key];
     if (!k || (Array.isArray(k) ? !k.includes(value) : k instanceof RegExp ? !k.test(value) : typeof value !== k)) throw new Error('Ungültige Einstellung.');
     settings[key] = value; writeJson(path.join(DATA, 'settings.json'), settings);
     if (key === 'autostart') app.setLoginItemSettings({ openAtLogin: value, args: ['--versteckt'] }); if (key === 'hotkey') hotkey(); emit('settings', settings);
@@ -401,7 +403,7 @@ function guard(w) { w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }
 function createWindow(hidden) {
   win = new BrowserWindow({ width: 1320, height: 840, minWidth: 940, minHeight: 620, show: false, backgroundColor: '#141414', title: 'Calcy', icon: ICON, titleBarStyle: 'hidden', titleBarOverlay: { color: '#00000000', symbolColor: '#f5f5f5', height: 48 }, webPreferences: prefs });
   guard(win); win.loadURL(UI); if (!hidden) win.once('ready-to-show', () => win.show());
-  win.on('close', (e) => { if (!quitting && settings.closeToTray) { e.preventDefault(); win.hide(); } else if (!quitting) { e.preventDefault(); app.quit(); } });
+  win.on('close', (e) => { if (!quitting && settings.closeToTray) { e.preventDefault(); win.hide(); } else if (!quitting) { e.preventDefault(); setImmediate(() => app.quit()); } });
 }
 const showWindow = () => { if (!win || win.isDestroyed()) createWindow(); if (win.isMinimized()) win.restore(); win.show(); win.focus(); };
 // quiet: zeigt das Overlay, ohne dem Spiel den Fokus zu nehmen. Meldet, ob es vorher zu war.
@@ -429,11 +431,11 @@ app.whenReady().then(async () => {
   session.defaultSession.setDisplayMediaRequestHandler(async (_r, ok) => { const s = await desktopCapturer.getSources({ types: ['screen'] }); ok(s[0] ? { video: s[0], audio: 'loopback' } : {}); });
   Menu.setApplicationMenu(null); fs.rmSync(PASTE, { recursive: true, force: true });
   if (app.isPackaged && !process.env.CALCY_HOME) app.setAsDefaultProtocolClient('calcy');
-  bridge = await startBridge(fromClaude); writeJson(path.join(DATA, 'bridge.json'), { port: bridge.port, key: bridge.key });
+  bridge = await startBridge(fromClaude, (id, e) => chats.hook(id, e)); writeJson(path.join(DATA, 'bridge.json'), { port: bridge.port, key: bridge.key });
   createWindow(process.argv.includes('--versteckt')); hotkey();
   tray = new Tray(nativeImage.createFromPath(ICON).resize({ width: 16, height: 16 })); tray.setToolTip('Calcy');
   tray.setContextMenu(Menu.buildFromTemplate([{ label: 'Calcy öffnen', click: showWindow }, { label: 'Overlay (Alt+C)', click: () => showOverlay() }, { type: 'separator' }, { label: 'Beenden', click: () => app.quit() }])); tray.on('click', showWindow);
   const fixed = await mods.recover().catch((e) => { emit('toast', { text: e.message, bad: true }); return []; }); if (fixed.length) setTimeout(() => emit('toast', { text: `Originalspiel wiederhergestellt: ${fixed.join(', ')}. Mods laufen ab jetzt in einer eigenen Kopie.` }), 1500);
-  openArg(process.argv); art.load(library.games).catch(() => {}); art.loadFar([...far.values()]).catch(() => {}); refreshGames();
+  openArg(process.argv); art.load(library.games).catch(() => {}); art.loadFar([...far.values()]).catch(() => {}); refreshGames().finally(() => { if (settings.resume && !quitting) chats.resumeCut(); });
   if (!process.env.CALCY_HOME || process.env.CALCY_UPDATES) { lookForUpdate(); setInterval(lookForUpdate, 6 * 3600e3); }
 });
